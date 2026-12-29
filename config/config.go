@@ -176,6 +176,10 @@ type BridgeConfig struct {
 	ReplyPrefix        string
 	ShowContextMulti   bool
 
+	// IRC color codes (e.g. "\x0314"), empty when disabled
+	ReplyContextColor string
+	ReactionColor     string
+
 	// Quote in reply settings
 	QuoteThreaded bool
 	QuoteAuthor   string
@@ -574,6 +578,10 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		quoteThreaded = c.v.GetBool(key)
 	}
 
+	// Invalid colors are reported once by warnConfigOptions and disabled here.
+	replyContextColor, _ := parseIRCColor(c.v.GetString(k("ReplyContextColor")))
+	reactionColor, _ := parseIRCColor(c.v.GetString(k("ReactionColor")))
+
 	bc := BridgeConfig{
 		Disable: c.v.GetBool(k("Disable")),
 		// Restrict is protocol-specific and intentionally not inherited from [bridge]/[common].
@@ -597,6 +605,9 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		ShortenThreadID:    shortenThreadID,
 		HideThreadIDPrefix: hideThreadIDPrefix,
 		ReplyPrefix:        c.v.GetString(k("ReplyPrefix")),
+
+		ReplyContextColor: replyContextColor,
+		ReactionColor:     reactionColor,
 
 		QuoteThreaded: quoteThreaded,
 		QuoteAuthor:   c.v.GetString(k("QuoteAuthor")),
@@ -784,6 +795,19 @@ func (c *Config) warnConfigOptions() {
 		for _, key := range [...]string{"Restrict", "SkipTLSVerify"} {
 			if c.v.IsSet(sharedSec + "." + key) {
 				l.Warnf("%s.%s is protocol-specific and ignored under [%s]; set it per protocol section instead", sharedSec, key, sharedSec)
+			}
+		}
+	}
+
+	for _, section := range [...]string{
+		sectionBridge, sectionCommon,
+		sectionMattermost, sectionSlack, sectionMatrix, sectionMSTeams,
+		sectionGoogleChat, sectionRocketChat, sectionSignal, sectionWhatsApp, sectionMastodon,
+	} {
+		for _, name := range [...]string{"ReplyContextColor", "ReactionColor"} {
+			key := section + "." + name
+			if _, ok := parseIRCColor(c.v.GetString(key)); !ok {
+				l.Warnf("invalid color %s=%q, use \"off\" or an IRC color number from 0 to %d", key, c.v.GetString(key), maxIRCColor)
 			}
 		}
 	}
@@ -1532,6 +1556,25 @@ func unquoteString(s string) string {
 	}
 
 	return s
+}
+
+// maxIRCColor is the highest IRC color number, as 99 stands for the client's default color.
+const maxIRCColor = 98
+
+// parseIRCColor returns the color code for an IRC color number, or an empty string when it is
+// "off" or unset. The number is always two digits, so that digits following it stay text.
+func parseIRCColor(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.EqualFold(value, "off") {
+		return "", true
+	}
+
+	color, err := strconv.Atoi(value)
+	if err != nil || color < 0 || color > maxIRCColor {
+		return "", false
+	}
+
+	return fmt.Sprintf("\x03%02d", color), true
 }
 
 func validate(runtimeCfg *RuntimeConfig) error {

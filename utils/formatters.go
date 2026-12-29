@@ -1593,7 +1593,7 @@ func findCodeBlockClose(line, trimmed, marker string) (int, int, bool) {
 	}
 
 	after := strings.TrimSpace(line[end:])
-	if after != "" && !strings.HasPrefix(after, "\x1d(") && !strings.HasPrefix(after, "(re @") {
+	if after != "" && !strings.HasPrefix(after, "\x1d(") && !strings.HasPrefix(trimLeadingIRCColor(after), "(re @") {
 		return -1, -1, false
 	}
 
@@ -2125,6 +2125,15 @@ func skipIRCColorDigits(s string, i int) int {
 	}
 
 	return i
+}
+
+// trimLeadingIRCColor strips the color code opening a colored "(re @user: message)".
+func trimLeadingIRCColor(s string) string {
+	if s == "" || s[0] != '\x03' {
+		return s
+	}
+
+	return s[skipIRCColorDigits(s, 1):]
 }
 
 func hasHexDigits6(s string, i int) bool {
@@ -3929,7 +3938,7 @@ func stripTableTrailingSuffix(line string) (string, string) {
 	if lastPipe >= 0 {
 		after := strings.TrimSpace(line[lastPipe+1:])
 		if (strings.HasPrefix(after, "\x1d(") && strings.HasSuffix(after, ")\x1d")) ||
-			(strings.HasPrefix(after, "(re @") && strings.HasSuffix(after, ")")) {
+			(strings.HasPrefix(trimLeadingIRCColor(after), "(re @") && strings.HasSuffix(strings.TrimSuffix(after, "\x03"), ")")) {
 			return line[:lastPipe+1], after
 		}
 	}

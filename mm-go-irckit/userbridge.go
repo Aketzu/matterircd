@@ -1193,7 +1193,11 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 
 	u.restoreDeferredAutoView(event.ChannelID)
 
-	event.Text = u.applyShowMentions(event.Text)
+	if event.Event == eventReaction {
+		event.Text = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
+	}
+
+	event.Text = colorizeReplyContext(u.applyShowMentions(event.Text), event.ParentID, brCfg.ReplyContextColor)
 
 	var (
 		showContext bool
@@ -1253,7 +1257,7 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 		}
 	}
 
-	text = utils.WrapMessage(text, maxlen, hardLineSplit)
+	text = wrapReplyMessage(text, maxlen, hardLineSplit, brCfg.ReplyContextColor)
 	addPrefix := false
 
 	// Remove message thread context prefix for formatting and remember to add it back
@@ -1320,8 +1324,9 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 	}
 
 	var (
-		pendingEmpty []string
-		hasEmitted   bool
+		pendingEmpty     []string
+		hasEmitted       bool
+		replyContextOpen bool
 	)
 
 	utils.ProcessMessageText(text, opts, func(line string) {
@@ -1343,6 +1348,8 @@ func (u *User) handleDirectMessageEvent(br bridge.Bridger, sessionGen uint64, ev
 		}
 
 		pendingEmpty = pendingEmpty[:0]
+
+		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
 
 		emitLine(line)
 
@@ -1803,6 +1810,10 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		return true
 	}
 
+	if event.Event == eventReaction {
+		event.Text = colorizeReaction(event.Text, brCfg.ReactionColor, brCfg.ReplyContextColor)
+	}
+
 	event.Text = u.applyShowMentions(event.Text)
 
 	if event.Sender != nil && event.Sender.Me && event.ChannelType != "D" && event.Event != eventPostDeleted && event.Event != eventReaction {
@@ -1810,6 +1821,8 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	} else {
 		u.applyRepliedHighlight(event)
 	}
+
+	event.Text = colorizeReplyContext(event.Text, event.ParentID, brCfg.ReplyContextColor)
 
 	u.recordSeenID(event.ChannelID, event.ParentID, false)
 	u.recordSeenID(event.ChannelID, event.MessageID, false)
@@ -1878,7 +1891,7 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		}
 	}
 
-	text = utils.WrapMessage(text, maxlen, hardLineSplit)
+	text = wrapReplyMessage(text, maxlen, hardLineSplit, brCfg.ReplyContextColor)
 	addPrefix := false
 
 	// Remove message thread context prefix for formatting and remember to add it back
@@ -1940,8 +1953,9 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 	}
 
 	var (
-		pendingEmpty []string
-		hasEmitted   bool
+		pendingEmpty     []string
+		hasEmitted       bool
+		replyContextOpen bool
 	)
 
 	utils.ProcessMessageText(text, opts, func(line string) {
@@ -1963,6 +1977,8 @@ func (u *User) handleChannelMessageEvent(br bridge.Bridger, sessionGen uint64, e
 		}
 
 		pendingEmpty = pendingEmpty[:0]
+
+		line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
 
 		emitLine(line)
 
@@ -4546,15 +4562,19 @@ func (u *User) replayHistoryEvents(ctx context.Context, br bridge.Bridger, brcha
 			wrapLimit = max(wrapLimit-len("\x01ACTION \x01"), 1)
 		}
 
-		textToProcess := utils.WrapMessage(text, wrapLimit, hardLineSplit)
+		coloredText := colorizeReplyContext(text, parentID, brCfg.ReplyContextColor)
+		textToProcess := wrapReplyMessage(coloredText, wrapLimit, hardLineSplit, brCfg.ReplyContextColor)
 
 		lines := collectProcessedLines(textToProcess, opts)
+		replyContextOpen := false
 
 		suffixOnly := !brCfg.PrefixContext && brCfg.SuffixContext
 		showMulti := brCfg.ShowContextMulti
 		firstFileIdx, lastFileIdx := nonNilFileBounds(files)
 
 		for i, line := range lines {
+			line, replyContextOpen = keepReplyContextColor(line, replyContextOpen, brCfg.ReplyContextColor)
+
 			if nick == systemUser && line != "" {
 				line = "\x1d" + line + "\x1d"
 			}
