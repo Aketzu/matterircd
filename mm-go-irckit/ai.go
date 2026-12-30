@@ -3,9 +3,11 @@
 package irckit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,9 +15,14 @@ import (
 	"github.com/42wim/matterircd/ai"
 	"github.com/42wim/matterircd/bridge"
 	"github.com/42wim/matterircd/utils"
+	"github.com/sorcix/irc"
 )
 
-const maxSummarizeDuration = 30 * 24 * time.Hour
+const (
+	maxSummarizeDuration        = 30 * 24 * time.Hour
+	maxSummarizeTranscriptBytes = 256 * 1024
+	summarizeThinkingAuto       = "auto"
+)
 
 type summarizeQuery struct {
 	Count    int
@@ -47,7 +54,64 @@ func (u *User) isBareSummarizePostID(target string) bool {
 	return (hasResolver || proto == serviceSlack || proto == serviceMsTeams || proto == serviceGoogleChat) && br.NormalizePostID(target) != ""
 }
 
-func (u *User) getSummarizeThreadEvents(ctx context.Context, br bridge.Bridger, postID string) (string, []*bridge.Event, error) {
+func summarizeEventCreateAt(ev *bridge.Event) int64 {
+	if ev == nil {
+		return 0
+	}
+
+	switch e := ev.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		return e.CreateAt
+	case *bridge.DirectMessageEvent:
+		return e.CreateAt
+	default:
+		return 0
+	}
+}
+
+func capSummarizeThreadEvents(events []*bridge.Event, query summarizeQuery) []*bridge.Event {
+	if len(events) == 0 {
+		return events
+	}
+
+	if query.Since > 0 {
+		filtered := make([]*bridge.Event, 0, len(events))
+		for i, ev := range events {
+			ts := summarizeEventCreateAt(ev)
+			if i == 0 || ts == 0 || ts >= query.Since {
+				filtered = append(filtered, ev)
+			}
+		}
+
+		events = filtered
+	}
+
+	limit := query.Count
+	if limit <= 0 {
+		limit = query.MaxCount
+	}
+
+	if query.MaxCount > 0 && limit > query.MaxCount {
+		limit = query.MaxCount
+	}
+
+	if limit <= 0 || len(events) <= limit {
+		return events
+	}
+
+	if limit == 1 {
+		return events[len(events)-1:]
+	}
+
+	// Preserve the thread root alongside the most recent replies.
+	capped := make([]*bridge.Event, 0, limit)
+	capped = append(capped, events[0])
+	capped = append(capped, events[len(events)-(limit-1):]...)
+
+	return capped
+}
+
+func (u *User) getSummarizeThreadEvents(ctx context.Context, br bridge.Bridger, postID string, query summarizeQuery) (string, []*bridge.Event, error) {
 	resolved, err := resolveBridgePostID(u, "", postID)
 	if err != nil {
 		return "", nil, err
@@ -62,7 +126,7 @@ func (u *User) getSummarizeThreadEvents(ctx context.Context, br bridge.Bridger, 
 		return "", nil, fmt.Errorf("thread '@@%s' not found", displayPostID(postID))
 	}
 
-	return "thread " + displayPostID(postID), events, nil
+	return "thread " + displayPostID(postID), capSummarizeThreadEvents(events, query), nil
 }
 
 func (u *User) getSummarizeChannelEvents(ctx context.Context, br bridge.Bridger, channelID string, query summarizeQuery) []*bridge.Event {
@@ -78,19 +142,19 @@ func (u *User) getSummarizeChannelEvents(ctx context.Context, br bridge.Bridger,
 	return br.GetPosts(ctx, channelID, query.Count)
 }
 
-func (u *User) resolveBareSummarizePostID(ctx context.Context, br bridge.Bridger, target string) (string, []*bridge.Event, bool, error) {
+func (u *User) resolveBareSummarizePostID(ctx context.Context, br bridge.Bridger, target string, query summarizeQuery) (string, []*bridge.Event, bool, error) {
 	resolved, err := u.resolveShortID("", target)
 	if err != nil {
 		return "", nil, true, err
 	}
 
 	if resolved != "" {
-		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, resolved)
+		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, resolved, query)
 		return label, events, true, threadErr
 	}
 
 	if u.isBareSummarizePostID(target) {
-		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, target)
+		label, events, threadErr := u.getSummarizeThreadEvents(ctx, br, target, query)
 		return label, events, true, threadErr
 	}
 
@@ -176,12 +240,19 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 		return "", nil, errors.New("not logged in")
 	}
 
-	ctx := u.sessionContext()
+	return u.getSummarizeEventsFor(u.sessionContext(), br, target, query)
+}
+
+func (u *User) getSummarizeEventsFor(ctx context.Context, br bridge.Bridger, target string, query summarizeQuery) (string, []*bridge.Event, error) {
+	if br == nil {
+		return "", nil, errors.New("not logged in")
+	}
+
 	target = strings.TrimSpace(target)
 
 	// Post / Thread ID (@@<id>)
 	if postID, isThread := strings.CutPrefix(target, "@@"); isThread {
-		return u.getSummarizeThreadEvents(ctx, br, postID)
+		return u.getSummarizeThreadEvents(ctx, br, postID, query)
 	}
 
 	// Channel (#...)
@@ -192,23 +263,28 @@ func (u *User) getSummarizeEvents(target string, query summarizeQuery) (string, 
 	explicitDM := strings.HasPrefix(target, "@")
 	if !explicitDM {
 		if strings.HasPrefix(target, "$") || strings.HasSuffix(target, "…") {
-			return u.getSummarizeThreadEvents(ctx, br, target)
+			return u.getSummarizeThreadEvents(ctx, br, target, query)
 		}
 
 		if exactID := u.lookupExactShortID("", target); exactID != "" {
-			return u.getSummarizeThreadEvents(ctx, br, exactID)
+			return u.getSummarizeThreadEvents(ctx, br, exactID, query)
 		}
 	}
 
-	// Direct Message (user or @user)
+	// Direct Message (user or @user) or bare channel name
 	userName := strings.TrimPrefix(target, "@")
 
 	if brchannel, ok := u.resolveSummarizeDMChannel(ctx, br, userName, explicitDM); ok {
-		return "@" + userName, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
+		label := "@" + userName
+		if !explicitDM && !brchannel.DM && !br.IsDMChannelName(brchannel.Name) {
+			label = "#" + cmp.Or(brchannel.Name, userName)
+		}
+
+		return label, u.getSummarizeChannelEvents(ctx, br, brchannel.ID, query), nil
 	}
 
 	if !explicitDM {
-		label, events, matched, err := u.resolveBareSummarizePostID(ctx, br, target)
+		label, events, matched, err := u.resolveBareSummarizePostID(ctx, br, target, query)
 		if matched {
 			return label, events, err
 		}
@@ -246,14 +322,14 @@ func parseSummarizeAIThinkingMode(arg string) (string, bool) {
 		return "medium", true
 	case "high":
 		return "high", true
-	case "auto":
-		return "auto", true
+	case summarizeThinkingAuto:
+		return summarizeThinkingAuto, true
 	default:
 		return "", false
 	}
 }
 
-const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
+const invalidSummarizeOptionMsg = "invalid option: expected post count (e.g. 50), duration (e.g. 24h, 7d), thinking mode (off, low, medium, high), provider (claude, copilot, deepseek, gemini, muse, openai, openrouter, xai), or model (e.g. gemini-4-hydrogen)"
 
 func hasNonEmptyPrefix(s, prefix string) bool {
 	return strings.HasPrefix(s, prefix) && len(s) > len(prefix)
@@ -301,13 +377,15 @@ func isValidSummarizeModel(model string) bool {
 
 //nolint:funlen,gocyclo,gocognit
 func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summarizeQuery, error) {
-	if maxLimit == 0 {
+	if maxLimit <= 0 {
 		maxLimit = 100
 	}
 
-	if defaultLimit == 0 {
+	if defaultLimit <= 0 {
 		defaultLimit = 30
 	}
+
+	defaultLimit = min(defaultLimit, maxLimit)
 
 	query := summarizeQuery{Count: defaultLimit, MaxCount: maxLimit}
 	hasLimit := false
@@ -338,8 +416,8 @@ func parseSummarizeLimit(extraArgs []string, defaultLimit, maxLimit int) (summar
 			continue
 		}
 
-		// Try parsing as a time duration (e.g. 24h, 30m)
-		d, err := time.ParseDuration(arg)
+		// Try parsing as a time duration (e.g. 24h, 30m, 7d, 2w)
+		d, err := utils.ParseDuration(arg)
 		if err == nil {
 			if hasLimit {
 				return summarizeQuery{}, errors.New("limit or duration specified more than once")
@@ -419,7 +497,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	if len(args) == 0 || len(args) > 5 {
+	if len(args) == 0 || len(args) > 5 || (len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "help")) {
 		u.MsgUser(toUser, "Usage: SUMMARIZE <#channel | user | @@thread_id> [post_count | duration] [thinking] [provider [model] | model]")
 		u.MsgUser(toUser, "e.g. SUMMARIZE #dev 50, SUMMARIZE #dev 24h gemini high, SUMMARIZE #dev 1h gemini hydrogen, SUMMARIZE #dev 1h gemini-4-hydrogen, SUMMARIZE @@q3kz9... openai")
 
@@ -433,21 +511,29 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		return
 	}
 
-	provider := query.Provider
+	provider := strings.TrimSpace(query.Provider)
 	if provider == "" {
-		provider = cfg.Provider
+		provider = strings.TrimSpace(cfg.Provider)
 	}
 
 	if provider == "" {
 		provider = ai.AIGeminiProvider
 	}
 
-	defaultModel := ai.GetModel(provider, cfg.Model, cfg.Models)
+	defaultModel := cfg.GetModel(provider)
 
 	model := defaultModel
 	if query.Model != "" {
 		model = query.Model
 	}
+
+	br := u.currentBridge()
+	if br == nil {
+		u.MsgUser(toUser, "Not logged in.")
+		return
+	}
+
+	sessionCtx := u.sessionContext()
 
 	token := cfg.GetToken(provider)
 
@@ -508,7 +594,7 @@ func summarize(u *User, toUser *User, args []string, service string) {
 			return
 		}
 
-		if token == "" && (strings.Contains(baseURL, "api.deepseek.com") || strings.Contains(baseURL, "api.meta.ai") || strings.Contains(baseURL, "api.openai.com") || strings.Contains(baseURL, "api.x.ai") || strings.Contains(baseURL, "inference.hetzner.com")) {
+		if token == "" && ai.RequiresOpenAIToken(baseURL) {
 			u.MsgUser(toUser, fmt.Sprintf("%s AI is not configured (missing token).", provider))
 
 			return
@@ -520,11 +606,15 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 			return
 		}
-	default:
+	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		switch {
 		case cfg.ServiceAccountFile != "":
-			geminiClient, err := ai.NewGeminiClient(u.ctx, cfg.ServiceAccountFile, cfg.Project, cfg.Location, model)
+			geminiClient, err := ai.NewGeminiClient(sessionCtx, cfg.ServiceAccountFile, cfg.Project, cfg.Location, model)
 			if err != nil {
+				if u.isSessionStale(br, sessionCtx) {
+					return
+				}
+
 				u.MsgUser(toUser, fmt.Sprintf("Failed to initialize Gemini AI: %v", err))
 
 				return
@@ -548,17 +638,21 @@ func summarize(u *User, toUser *User, args []string, service string) {
 
 			return
 		}
-	}
+	default:
+		u.MsgUser(toUser, fmt.Sprintf("Unknown AI provider %q.", provider))
 
-	br := u.currentBridge()
-	if br == nil {
-		u.MsgUser(toUser, "Not logged in.")
 		return
 	}
 
-	sessionCtx := u.sessionContext()
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
 
-	contextLabel, events, err := u.getSummarizeEvents(args[0], query)
+	contextLabel, events, err := u.getSummarizeEventsFor(sessionCtx, br, args[0], query)
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
+
 	if err != nil {
 		u.MsgUser(toUser, err.Error())
 
@@ -572,7 +666,10 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	}
 
 	if geminiClient, ok := aiClient.(*ai.GeminiClient); ok {
-		model = geminiClient.ResolveModel(sessionCtx, model)
+		model = geminiClient.ResolveModel(sessionCtx, defaultModel)
+		if u.isSessionStale(br, sessionCtx) {
+			return
+		}
 	}
 
 	fmtCfg := br.FormatterConfig()
@@ -587,22 +684,14 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		thinkingStr = ", thinking: " + query.Thinking
 	}
 
-	u.MsgUser(toUser, fmt.Sprintf("Fetching messages for %s and generating summary (provider: %s, model: %s%s) %s", contextLabel, provider, model, thinkingStr, ellipsis))
+	transcript, includedCount := u.buildSummarizeTranscript(events, maxSummarizeTranscriptBytes)
+	if transcript == "" {
+		u.MsgUser(toUser, "No messages found to summarize.")
 
-	var transcript strings.Builder
-
-	for _, event := range events {
-		switch e := event.Data.(type) {
-		case *bridge.ChannelMessageEvent:
-			if e.Sender != nil && e.Text != "" {
-				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeUserNick(e.Sender), e.Text)
-			}
-		case *bridge.DirectMessageEvent:
-			if e.Sender != nil && e.Text != "" {
-				fmt.Fprintf(&transcript, "%s: %s\n", u.sanitizeUserNick(e.Sender), e.Text)
-			}
-		}
+		return
 	}
+
+	u.MsgUser(toUser, fmt.Sprintf("Fetching messages for %s and generating summary (provider: %s, model: %s%s) %s", contextLabel, provider, model, thinkingStr, ellipsis))
 
 	extraInstructions := ""
 	if trimmed := strings.TrimSpace(cfg.Prompt); trimmed != "" {
@@ -615,30 +704,30 @@ func summarize(u *User, toUser *User, args []string, service string) {
 			"%sHighlight decisions, action items, and main points. Prefix users with '@'. "+
 			"Do not include a title or Markdown tables.\n\n"+
 			"[TRANSCRIPT]\n%s[/TRANSCRIPT]\n",
-		contextLabel, extraInstructions, transcript.String(),
+		contextLabel, extraInstructions, transcript,
 	)
 
 	thinking := query.Thinking
 	if thinking == "" {
-		thinking = "none"
+		thinking = summarizeThinkingAuto
 	}
 
 	nick := u.getNick()
 
 	switch strings.ToLower(provider) {
 	case ai.AIClaudeProvider, ai.AIAnthropicProvider:
-		baseURL := cfg.GetBaseURL(provider)
+		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 	case ai.AICopilotProvider, ai.AIGitHubProvider:
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s)", contextLabel, nick, provider, model, thinking)
 	case ai.AIOpenAIProvider, ai.AIOpenRouterProvider, ai.AIDeepSeekProvider, ai.AIXAIProvider, ai.AIGrokProvider, ai.AIMuseProvider, ai.AIMetaProvider, ai.AIHetznerProvider, ai.AIOllamaProvider, ai.AILocalProvider, ai.AIvLLMProvider:
-		baseURL := cfg.GetBaseURL(provider)
+		baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 		logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
-	default:
+	case ai.AIGeminiProvider, ai.AIGoogleProvider:
 		if cfg.ServiceAccountFile == "" {
-			baseURL := cfg.GetBaseURL(provider)
+			baseURL := ai.SanitizeURL(cfg.GetBaseURL(provider))
 
 			logger.Infof("AI summarization for %s requested by %s (provider: %s, model: %s, thinking: %s, url: %s)", contextLabel, nick, provider, model, thinking, baseURL)
 
@@ -659,6 +748,10 @@ func summarize(u *User, toUser *User, args []string, service string) {
 	startTime := time.Now()
 
 	summaryResult, err := aiClient.Summarize(sessionCtx, prompt, query.Thinking)
+	if u.isSessionStale(br, sessionCtx) {
+		return
+	}
+
 	if err != nil {
 		logger.Warnf("AI summarization failed for %s requested by %s: %v", contextLabel, nick, err)
 		u.MsgUser(toUser, fmt.Sprintf("Summarization failed: %v", err))
@@ -689,20 +782,108 @@ func summarize(u *User, toUser *User, args []string, service string) {
 		PreserveNewLines:   fmtCfg.PreserveNewLines,
 	}
 
-	summaryText := utils.WrapMessage(summaryResult.Content, u.maxLineLength())
+	hardLineSplit := u.cfg.Current().HardLineSplit
+
+	wrapLimit := u.maxLineLength()
+	if hardLineSplit && toUser != nil {
+		wrapLimit = max(min(wrapLimit, wireTextBudget(toUser.Prefix(), irc.PRIVMSG, u.getNick(), wrapLimit)), 1)
+	}
+
+	summaryText := utils.WrapMessage(summaryResult.Content, wrapLimit, hardLineSplit)
 
 	utils.ProcessMessageText(summaryText, opts, func(line string) {
 		trimmed := strings.TrimRight(line, " \r\t")
-		if trimmed != "" {
-			u.MsgUser(toUser, trimmed)
+		if trimmed == "" {
+			return
 		}
+
+		if hardLineSplit && len(trimmed) > wrapLimit {
+			for sub := range strings.SplitSeq(utils.WrapMessage(trimmed, wrapLimit, true), "\n") {
+				if sub != "" {
+					u.MsgUser(toUser, sub)
+				}
+			}
+
+			return
+		}
+
+		u.MsgUser(toUser, trimmed)
 	})
 
 	u.MsgUser(toUser, strings.Repeat("=", headingLen))
 
-	stats := formatSummarizeStats(len(events), transcript.Len(), model, summaryResult, duration)
+	stats := formatSummarizeStats(includedCount, len(transcript), model, summaryResult, duration)
 	u.MsgUser(toUser, stats)
 	logger.Infof("AI summarization completed for %s requested by %s %s", contextLabel, nick, stats)
+}
+
+func (u *User) formatSummarizeLine(event *bridge.Event) (string, bool) {
+	if event == nil {
+		return "", false
+	}
+
+	switch e := event.Data.(type) {
+	case *bridge.ChannelMessageEvent:
+		if e.Sender != nil && strings.TrimSpace(e.Text) != "" {
+			return u.sanitizeUserNick(e.Sender) + ": " + e.Text + "\n", true
+		}
+	case *bridge.DirectMessageEvent:
+		if e.Sender != nil && strings.TrimSpace(e.Text) != "" {
+			return u.sanitizeUserNick(e.Sender) + ": " + e.Text + "\n", true
+		}
+	}
+
+	return "", false
+}
+
+// buildSummarizeTranscript keeps the most recent messages that fit within maxBytes.
+func (u *User) buildSummarizeTranscript(events []*bridge.Event, maxBytes int) (string, int) {
+	lines := make([]string, 0, len(events))
+	for _, ev := range events {
+		if line, ok := u.formatSummarizeLine(ev); ok {
+			lines = append(lines, line)
+		}
+	}
+
+	if len(lines) == 0 {
+		return "", 0
+	}
+
+	start := len(lines)
+	total := 0
+
+	for i, line := range slices.Backward(lines) {
+		if maxBytes > 0 && total+len(line) > maxBytes {
+			break
+		}
+
+		total += len(line)
+		start = i
+	}
+
+	// If even the newest single message exceeds maxBytes, truncate it cleanly.
+	if start == len(lines) {
+		newest := lines[len(lines)-1]
+		if maxBytes > 0 && len(newest) > maxBytes {
+			if maxBytes == 1 {
+				return "\n", 1
+			}
+
+			newest = truncateUTF8(newest, maxBytes-1, "") + "\n"
+		}
+
+		return newest, 1
+	}
+
+	var b strings.Builder
+
+	b.Grow(total)
+
+	for _, line := range lines[start:] {
+		b.WriteString(line)
+	}
+
+	return b.String(), len(lines) - start
 }
 
 func formatSummarizeStats(postCount, contentBytes int, requestedModel string, result *ai.SummaryResult, duration time.Duration) string {
@@ -789,16 +970,26 @@ func formatTokenUsage(usage ai.Usage) string {
 }
 
 func formatTokenNumber(n int) string {
-	if n < 0 {
-		return "-" + formatTokenNumber(-n)
+	neg := n < 0
+
+	s := strconv.FormatInt(int64(n), 10)
+	if neg {
+		s = s[1:]
 	}
 
-	s := strconv.Itoa(n)
 	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+
 		return s
 	}
 
 	var b strings.Builder
+
+	if neg {
+		b.WriteByte('-')
+	}
 
 	rem := len(s) % 3
 	if rem > 0 {
@@ -806,7 +997,7 @@ func formatTokenNumber(n int) string {
 	}
 
 	for i := rem; i < len(s); i += 3 {
-		if b.Len() > 0 {
+		if i > 0 {
 			b.WriteByte(',')
 		}
 

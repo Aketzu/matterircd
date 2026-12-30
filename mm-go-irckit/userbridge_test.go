@@ -117,6 +117,10 @@ func (b *replayTestBridge) GetUsers() []*bridge.UserInfo {
 	return nil
 }
 
+func (b *replayTestBridge) GetUserCount() int {
+	return 0
+}
+
 func (b *replayTestBridge) GetUser(_ context.Context, userID string) *bridge.UserInfo {
 	b.mu.Lock()
 	b.whoisCalls = append(b.whoisCalls, "GetUser:"+userID)
@@ -4902,7 +4906,7 @@ func TestModeUserAndMissingNamesWhoTerminators(t *testing.T) {
 
 func TestCmdCapStructuredWireFormat(t *testing.T) {
 	br := &replayTestBridge{protocol: serviceMattermost}
-	u, rec := newRecordingTestUserBridge(t, "", br)
+	u, rec := newRecordingTestUserBridge(t, "ServerTime = true\n", br)
 
 	_ = CmdCap(u.Srv, u, &irc.Message{Command: irc.CAP, Params: []string{irc.CAP_LS}})
 
@@ -7672,7 +7676,7 @@ LogExcludeChannels = ["ch-flux-id"]
 	// Scrollback and search (/scrollback, /search) are user-initiated and MUST remain logged
 	// even for excluded users and excluded channels.
 	logBuf.Reset()
-	dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
 		Type: "direct_message",
 		Data: &bridge.DirectMessageEvent{
 			ChannelID: "dm-1",
@@ -7687,7 +7691,7 @@ LogExcludeChannels = ["ch-flux-id"]
 	assert.Contains(t, logBuf.String(), "scrollback dm visible")
 
 	logBuf.Reset()
-	dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
 		Type: "channel_message",
 		Data: &bridge.ChannelMessageEvent{
 			ChannelID:   "ch-flux-id",
@@ -8393,7 +8397,7 @@ Unicode = true
 				Files:       []*bridge.File{nil, file},
 			},
 		}
-		dispatchHistoricalEvent(u, br, u, scrollEv, "", nil, false)
+		dispatchHistoricalEvent(u.sessionContext(), u, br, u, scrollEv, "", nil, false)
 		assert.Contains(t, rc.take(), want+"\r\n")
 	})
 
@@ -8440,7 +8444,7 @@ Unicode = true
 		assert.True(t, ok)
 		assert.Contains(t, rcP.take(), "[@@m-sparse-prefix]")
 
-		dispatchHistoricalEvent(uP, brP, uP, prefixEv, "", nil, false)
+		dispatchHistoricalEvent(uP.sessionContext(), uP, brP, uP, prefixEv, "", nil, false)
 		assert.Contains(t, rcP.take(), "[@@m-sparse-prefix]")
 
 		// SuffixContext with trailing nil entry in file-only event and all-nil files on text event.
@@ -8496,10 +8500,10 @@ Unicode = true
 		assert.Contains(t, replayOut, "[@@m-sparse-suffix]")
 		assert.Contains(t, replayOut, "[@@m-text-nilfile]")
 
-		dispatchHistoricalEvent(uS, brS, uS, suffixFileEv, "", nil, false)
+		dispatchHistoricalEvent(uS.sessionContext(), uS, brS, uS, suffixFileEv, "", nil, false)
 		assert.Contains(t, rcS.take(), "[@@m-sparse-suffix]")
 
-		dispatchHistoricalEvent(uS, brS, uS, suffixTextEv, "", nil, false)
+		dispatchHistoricalEvent(uS.sessionContext(), uS, brS, uS, suffixTextEv, "", nil, false)
 		assert.Contains(t, rcS.take(), "[@@m-text-nilfile]")
 	})
 }

@@ -49,9 +49,14 @@ func DefaultCommands() Commands {
 func CmdAway(s Server, u *User, msg *irc.Message) error {
 	nick := u.getNick()
 
+	awayText := msg.Trailing
+	if awayText == "" && len(msg.Params) > 0 {
+		awayText = strings.Join(msg.Params, " ")
+	}
+
 	br := u.currentBridge()
 	if br != nil && br.BridgeConfig().DisableAway {
-		if msg.Trailing == "" {
+		if awayText == "" {
 			u.away.Store(false)
 
 			return s.EncodeMessage(u, irc.RPL_UNAWAY, []string{nick}, "You are no longer marked as being away")
@@ -62,7 +67,7 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 
 	u.statusMu.Lock()
 
-	if msg.Trailing == "" {
+	if awayText == "" {
 		u.away.Store(false)
 		u.setSelfStatus(statusOnline)
 		u.touchActivity()
@@ -88,20 +93,54 @@ func CmdAway(s Server, u *User, msg *irc.Message) error {
 	return s.EncodeMessage(u, irc.RPL_NOWAWAY, []string{nick}, "You have been marked as being away")
 }
 
+func serverTimeEnabled(u *User) bool {
+	return u != nil && u.userSession != nil && u.cfg != nil && u.cfg.Current().ServerTime
+}
+
+func capReplyTarget(s Server, u *User) string {
+	if srv, ok := s.(*server); ok {
+		srv.RLock()
+		registered := srv.hasUserPointerLocked(u, u.ID())
+		srv.RUnlock()
+
+		if !registered {
+			return "*"
+		}
+	}
+
+	return nickOrStar(u)
+}
+
 //nolint:funlen,gocognit,gocyclo
 func CmdCap(s Server, u *User, msg *irc.Message) error {
-	if len(msg.Params) < 1 {
+	params := msg.Params
+	trailing := msg.Trailing
+
+	if len(params) == 0 && trailing != "" {
+		params = []string{trailing}
+		trailing = ""
+	}
+
+	if len(params) < 1 {
 		return nil
 	}
 
-	subcommand := strings.ToUpper(msg.Params[0])
+	target := capReplyTarget(s, u)
+	allowServerTime := serverTimeEnabled(u)
+	subcommand := strings.ToUpper(params[0])
+
 	switch subcommand {
 	case irc.CAP_LS:
+		lsCaps := "message-tags"
+		if allowServerTime {
+			lsCaps = "message-tags server-time"
+		}
+
 		_ = u.Encode(&irc.Message{
 			Prefix:        s.Prefix(),
 			Command:       irc.CAP,
-			Params:        []string{"*", irc.CAP_LS},
-			Trailing:      "message-tags server-time",
+			Params:        []string{target, irc.CAP_LS},
+			Trailing:      lsCaps,
 			EmptyTrailing: true,
 		})
 
@@ -111,7 +150,7 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 		u.capsMu.RLock()
 
 		for capName, active := range u.Caps {
-			if active {
+			if active && (capName != capServerTime || allowServerTime) {
 				enabled = append(enabled, capName)
 			}
 		}
@@ -123,25 +162,32 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 		_ = u.Encode(&irc.Message{
 			Prefix:        s.Prefix(),
 			Command:       irc.CAP,
-			Params:        []string{"*", irc.CAP_LIST},
+			Params:        []string{target, irc.CAP_LIST},
 			Trailing:      strings.Join(enabled, " "),
 			EmptyTrailing: true,
 		})
 
 	case irc.CAP_REQ:
-		reqCaps := msg.Trailing
-		if reqCaps == "" && len(msg.Params) > 1 {
-			reqCaps = msg.Params[1]
+		var reqParts []string
+		if len(params) > 1 {
+			reqParts = append(reqParts, params[1:]...)
 		}
+
+		if trailing != "" {
+			reqParts = append(reqParts, trailing)
+		}
+
+		reqCaps := strings.Join(reqParts, " ")
 
 		fields := strings.Fields(reqCaps)
 		supported := true
 
 		for _, capName := range fields {
-			cleanCap, _ := strings.CutPrefix(capName, "-")
+			cleanCap, removing := strings.CutPrefix(capName, "-")
 
-			switch cleanCap {
-			case "message-tags", "server-time":
+			switch {
+			case cleanCap == "message-tags":
+			case cleanCap == capServerTime && (allowServerTime || removing):
 			default:
 				supported = false
 			}
@@ -153,7 +199,6 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 
 		if supported && len(fields) > 0 {
 			u.capsMu.Lock()
-			defer u.capsMu.Unlock()
 
 			if u.Caps == nil {
 				u.Caps = make(map[string]bool)
@@ -167,12 +212,14 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 				}
 			}
 
+			u.capsMu.Unlock()
+
 			// Ensure we are sending the ACK EXACTLY as IRCv3 expects.
 			// IRC formatting: CAP * ACK :message-tags
 			_ = u.Encode(&irc.Message{
 				Prefix:        s.Prefix(),
 				Command:       irc.CAP,
-				Params:        []string{"*", irc.CAP_ACK},
+				Params:        []string{target, irc.CAP_ACK},
 				Trailing:      reqCaps,
 				EmptyTrailing: true,
 			})
@@ -180,7 +227,7 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 			_ = u.Encode(&irc.Message{
 				Prefix:        s.Prefix(),
 				Command:       irc.CAP,
-				Params:        []string{"*", irc.CAP_NAK},
+				Params:        []string{target, irc.CAP_NAK},
 				Trailing:      reqCaps,
 				EmptyTrailing: true,
 			})
@@ -189,7 +236,7 @@ func CmdCap(s Server, u *User, msg *irc.Message) error {
 	case irc.CAP_END:
 		// Do nothing
 	default:
-		_ = s.EncodeMessage(u, "410", []string{"*", subcommand}, "Invalid or unsupported CAP command")
+		_ = s.EncodeMessage(u, "410", []string{target, subcommand}, "Invalid or unsupported CAP command")
 	}
 
 	return nil
@@ -201,25 +248,33 @@ func CmdInvite(s Server, u *User, msg *irc.Message) error {
 
 	other, ok := s.HasUser(who)
 	if !ok {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), who}, "No such nick/channel")
+	}
+
+	ch, exists := s.HasChannel(channel)
+	if !exists {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), channel}, "No such channel")
+	}
+
+	br := u.currentBridge()
+	if br == nil {
 		return nil
 	}
 
-	if ch, exists := s.HasChannel(channel); exists {
-		br := u.currentBridge()
-		if br == nil {
-			return nil
-		}
+	ctx := u.sessionContext()
+	otherUser := other.getUser()
+	logger.Tracef("inviting %s to %s", otherUser, ch.ID())
 
-		otherUser := other.getUser()
-		logger.Tracef("inviting %s to %s", otherUser, ch.ID())
-
-		err := br.Invite(u.ctx, ch.ID(), otherUser)
-		if err != nil {
-			return err
-		}
+	err := br.Invite(ctx, ch.ID(), otherUser)
+	if u.isSessionStale(br, ctx) {
+		return nil
 	}
 
-	return nil
+	if err != nil {
+		return err
+	}
+
+	return s.EncodeMessage(u, irc.RPL_INVITING, []string{nickOrStar(u), other.getNick(), ch.String()}, "")
 }
 
 // CmdIson is a handler for the /ISON command.
@@ -252,22 +307,27 @@ func CmdKick(s Server, u *User, msg *irc.Message) error {
 
 	other, ok := s.HasUser(who)
 	if !ok {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), who}, "No such nick/channel")
+	}
+
+	ch, exists := s.HasChannel(channel)
+	if !exists {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), channel}, "No such channel")
+	}
+
+	br := u.currentBridge()
+	if br == nil {
 		return nil
 	}
 
-	if ch, exists := s.HasChannel(channel); exists {
-		br := u.currentBridge()
-		if br == nil {
-			return nil
-		}
+	ctx := u.sessionContext()
 
-		err := br.Kick(u.ctx, ch.ID(), other.getUser())
-		if err != nil {
-			return err
-		}
+	err := br.Kick(ctx, ch.ID(), other.getUser())
+	if u.isSessionStale(br, ctx) {
+		return nil
 	}
 
-	return nil
+	return err
 }
 
 func joinActiveChannel(s Server, u *User, channelID string) {
@@ -297,6 +357,10 @@ func CmdJoin(s Server, u *User, msg *irc.Message) error {
 
 		channelID, _, err := br.Join(ctx, channelName)
 		if err != nil {
+			if u.isSessionStale(br, ctx) {
+				continue
+			}
+
 			logger.Errorf("Cannot join channel %s, id %s, err: %v", channelName, channelID, err)
 
 			_ = s.EncodeMessage(u, irc.ERR_INVITEONLYCHAN, []string{u.getNick(), channel}, "Cannot join channel (+i)")
@@ -399,9 +463,14 @@ func CmdList(s Server, u *User, msg *irc.Message) error {
 
 	u.sendServerNotice("fetching channel list" + ellipsis)
 
+	ctx := u.sessionContext()
 	start := time.Now()
 
-	info, err := br.List(u.ctx)
+	info, err := br.List(ctx)
+	if u.isSessionStale(br, ctx) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
@@ -540,7 +609,7 @@ func CmdMotd(s Server, u *User, _ *irc.Message) error {
 	}
 
 	clientCount := s.ClientCount()
-	motd := s.Motd()
+	motd := slices.Clone(s.Motd())
 	nick := u.getNick()
 
 	err := u.Encode(&irc.Message{
@@ -592,54 +661,59 @@ func CmdMotd(s Server, u *User, _ *irc.Message) error {
 	})
 }
 
-// CmdNames is a handler for the /NAMES command.
-//
-//nolint:funlen
-func CmdNames(s Server, u *User, msg *irc.Message) error {
-	if len(msg.Params) < 1 || msg.Params[0] == "**" {
-		srv, ok := s.(*server)
-		if !ok {
-			return nil
-		}
-
-		srv.RLock()
-		joined := make([]*channel, 0, len(srv.channels))
-		seen := make(map[string]struct{}, len(srv.channels))
-
-		for _, intfCh := range srv.channels {
-			ch, ok := intfCh.(*channel)
-			if !ok {
-				continue
-			}
-
-			if !ch.HasUser(u) {
-				continue
-			}
-
-			if _, dup := seen[ch.name]; dup {
-				continue
-			}
-
-			seen[ch.name] = struct{}{}
-
-			joined = append(joined, ch)
-		}
-
-		srv.RUnlock()
-
-		sort.Slice(joined, func(i, j int) bool {
-			return joined[i].name < joined[j].name
-		})
-
-		// Send the deduplicated, sorted responses
-		for _, ch := range joined {
-			_ = ch.SendNamesResponse(u)
-		}
-
+func cmdNamesAllJoined(s Server, u *User) error {
+	srv, ok := s.(*server)
+	if !ok {
 		return nil
 	}
 
-	channels := msg.Params[0]
+	srv.RLock()
+	joined := make([]*channel, 0, len(srv.channels))
+	seen := make(map[string]struct{}, len(srv.channels))
+
+	for _, intfCh := range srv.channels {
+		ch, ok := intfCh.(*channel)
+		if !ok || !ch.HasUser(u) {
+			continue
+		}
+
+		if _, dup := seen[ch.name]; dup {
+			continue
+		}
+
+		seen[ch.name] = struct{}{}
+
+		joined = append(joined, ch)
+	}
+
+	srv.RUnlock()
+
+	sort.Slice(joined, func(i, j int) bool {
+		return joined[i].name < joined[j].name
+	})
+
+	if len(joined) == 0 {
+		return s.EncodeMessage(u, irc.RPL_ENDOFNAMES, []string{nickOrStar(u), "*"}, "End of /NAMES list.")
+	}
+
+	for _, ch := range joined {
+		_ = ch.SendNamesResponse(u)
+	}
+
+	return nil
+}
+
+// CmdNames is a handler for the /NAMES command.
+func CmdNames(s Server, u *User, msg *irc.Message) error {
+	channels := msg.Trailing
+	if len(msg.Params) > 0 {
+		channels = msg.Params[0]
+	}
+
+	if channels == "" || channels == "**" {
+		return cmdNamesAllJoined(s, u)
+	}
+
 	for len(channels) > 0 {
 		var channel string
 
@@ -672,6 +746,8 @@ func CmdNick(s Server, u *User, msg *irc.Message) error {
 		return nil
 	}
 
+	effectiveNick := newNick
+
 	// Validate local nick availability before renaming on the remote platform
 	// so a rejected reserved/duplicate nick cannot desync remote and local state.
 	if srv, ok := s.(*server); ok {
@@ -685,62 +761,86 @@ func CmdNick(s Server, u *User, msg *irc.Message) error {
 
 			return nil
 		}
+
+		effectiveNick = truncateNick(newNick, srv.config.MaxNickLen)
 	}
 
 	// only update remote nick if we're logged in
-	err := br.Nick(u.ctx, newNick)
-	if err != nil {
-		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), newNick}, "Erroneous nickname")
-		return err
+	ctx := u.sessionContext()
+
+	err := br.Nick(ctx, effectiveNick)
+	if u.isSessionStale(br, ctx) {
+		return nil
 	}
 
-	s.RenameUser(u, newNick)
+	if err != nil {
+		_ = s.EncodeMessage(u, irc.ERR_ERRONEUSNICKNAME, []string{nickOrStar(u), effectiveNick}, err.Error())
+		return nil
+	}
+
+	s.RenameUser(u, effectiveNick)
 
 	return nil
 }
 
+func cmdPartOne(s Server, u *User, chName, reason string) (error, bool) {
+	if strings.HasPrefix(chName, "&") {
+		return nil, false
+	}
+
+	ch, exists := s.HasChannel(chName)
+	if !exists {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), chName}, "No such channel"), false
+	}
+
+	if !ch.HasUser(u) {
+		return s.EncodeMessage(u, irc.ERR_NOTONCHANNEL, []string{nickOrStar(u), ch.String()}, "User not on that channel"), false
+	}
+
+	ch.Part(u, reason)
+
+	br := u.currentBridge()
+	if br == nil || br.BridgeConfig().PartFake {
+		_ = evictIfOnlyGhosts(ch)
+		return nil, false
+	}
+
+	ctx := u.sessionContext()
+
+	err := br.Part(ctx, ch.ID())
+	if err != nil {
+		if u.isSessionStale(br, ctx) {
+			return nil, true
+		}
+
+		_ = evictIfOnlyGhosts(ch)
+
+		return err, false
+	}
+
+	if retireIfOnlyGhosts(ch) {
+		u.clearChannelState(ch.ID())
+	}
+
+	return nil, false
+}
+
 // CmdPart is a handler for the /PART command.
 func CmdPart(s Server, u *User, msg *irc.Message) error {
-	var err error
+	var errs []error
 
-	channels := strings.SplitSeq(msg.Params[0], ",")
-	for chName := range channels {
-		// we can not leave & channels
-		if strings.HasPrefix(chName, "&") {
-			continue
+	for chName := range strings.SplitSeq(msg.Params[0], ",") {
+		err, stop := cmdPartOne(s, u, chName, msg.Trailing)
+		if stop {
+			return nil
 		}
 
-		ch, exists := s.HasChannel(chName)
-		if !exists {
-			err = s.EncodeMessage(u, irc.ERR_NOSUCHCHANNEL, []string{nickOrStar(u), chName}, "No such channel")
-			continue
-		}
-		// first part on irc
-		ch.Part(u, msg.Trailing)
-
-		br := u.currentBridge()
-		partFake := br == nil || br.BridgeConfig().PartFake
-
-		// now part on mattermost/slack
-		if !partFake {
-			err = br.Part(u.ctx, ch.ID())
-			if err != nil {
-				return err
-			}
-		}
-		// part all other (ghost)users on the channel
-		if !partFake {
-			if retireIfOnlyGhosts(ch) {
-				u.clearChannelState(ch.ID())
-			}
-		} else if !evictIfOnlyGhosts(ch) {
-			for _, k := range ch.Users() {
-				ch.Part(k, "")
-			}
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 
-	return err
+	return errors.Join(errs...)
 }
 
 // CmdPing is a handler for the /PING command.
@@ -890,7 +990,12 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	if len(msg.Params) > 1 {
 		tr := strings.Join(msg.Params[1:], " ")
 		msg.Params = []string{msg.Params[0]}
-		msg.Trailing += tr
+
+		if msg.Trailing == "" {
+			msg.Trailing = tr
+		} else {
+			msg.Trailing = tr + " " + msg.Trailing
+		}
 	}
 
 	query := msg.Params[0]
@@ -901,12 +1006,6 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	}
 
 	msg.Trailing = strings.ReplaceAll(msg.Trailing, "\r", "")
-	// fix non-rfc clients
-	if !strings.HasPrefix(msg.Trailing, ":") {
-		if len(msg.Params) == 2 {
-			msg.Trailing = msg.Params[1]
-		}
-	}
 
 	if parseCTCP(s, u, query, msg.Trailing) {
 		return nil
@@ -994,7 +1093,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			msg.Trailing = origTrailing
 		}
 
-		msgID, err2 := br.MsgChannel(u.ctx, chID, msg.Trailing)
+		ctx := u.sessionContext()
+
+		msgID, err2 := br.MsgChannel(ctx, chID, msg.Trailing)
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
+
 		if err2 != nil {
 			sendDeliveryError(s, u, query, "msg \""+shortenMsg(u, msg.Trailing)+"\" could not be sent: "+err2.Error())
 
@@ -1022,13 +1127,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 		switch {
 		case isServiceUser(toUser):
 			rawTrailing := msg.Trailing
-			msg.Trailing = "<redacted>"
+			msg.Trailing = redactedParam
 
 			if _, _, ok := u.resolveService(toNick); !ok {
 				return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.getNick(), query}, "No such nick/channel")
 			}
 
-			go u.handleServiceBot(toNick, toUser, rawTrailing)
+			u.startServiceCommand(toNick, toUser, rawTrailing)
 		case toUser.Conn == nil && toUser.getHost() == serviceName && isReservedServiceNick(toNick):
 			return nil
 		case toUser.Ghost, toUser.Me:
@@ -1055,11 +1160,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 			// Looked up in the background so a slow status fetch never delays the message.
 			// At most one lookup per recipient is in flight; a burst of DMs doesn't spawn more.
 			if toUser.awayLookupBusy.CompareAndSwap(false, true) {
-				go func(br bridge.Bridger) {
+				if !u.startSyncTask(br, func(ctx context.Context) {
 					defer toUser.awayLookupBusy.Store(false)
 
-					awayNotice(s, u, br, toUser)
-				}(br)
+					awayNotice(ctx, s, u, br, toUser)
+				}) {
+					toUser.awayLookupBusy.Store(false)
+				}
 			}
 
 			if quoteMsgUser(s, u, msg, toUserID) {
@@ -1076,7 +1183,13 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 				msg.Trailing = origTrailing
 			}
 
-			msgID, err2 := br.MsgUser(u.ctx, toUserID, msg.Trailing)
+			ctx := u.sessionContext()
+
+			msgID, err2 := br.MsgUser(ctx, toUserID, msg.Trailing)
+			if u.isSessionStale(br, ctx) {
+				return nil
+			}
+
 			if err2 != nil {
 				sendDeliveryError(s, u, query, "msg \""+shortenMsg(u, msg.Trailing)+"\" could not be sent: "+err2.Error())
 
@@ -1085,9 +1198,15 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 
 			u.touchActivity()
 			u.setMsgLast(toUserID, msgID, "")
-			u.recordSentIDs(toUserID, msgID, "", true)
-			u.saveLastViewedAt(br.GetChannelID(u.ctx, toUserID, ""))
-			u.maybePushDMTopicForUser(toUserID, toNick)
+			u.recordSentIDs(ctx, br, toUserID, msgID, "", true)
+
+			dmChannelID := br.GetChannelID(ctx, toUserID, "")
+			if u.isSessionStale(br, ctx) {
+				return nil
+			}
+
+			u.saveLastViewedAt(dmChannelID)
+			u.maybePushDMTopicForUser(ctx, br, toUserID, toNick)
 
 		default:
 			if msg.Trailing == resolvedTrailing {
@@ -1104,14 +1223,9 @@ func CmdPrivMsg(s Server, u *User, msg *irc.Message) error {
 	return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{u.getNick(), query}, "No such nick/channel")
 }
 
-func awayNotice(s Server, u *User, br bridge.Bridger, toUser *User) {
-	status, err := br.StatusUser(u.ctx, toUser.getUser())
-	if err != nil || u.ctx.Err() != nil {
-		return
-	}
-
-	// u.ctx outlives a bridge logout, so drop the result if this bridge was replaced meanwhile.
-	if u.currentBridge() != br {
+func awayNotice(ctx context.Context, s Server, u *User, br bridge.Bridger, toUser *User) {
+	status, err := br.StatusUser(ctx, toUser.getUser())
+	if err != nil || u.isSessionStale(br, ctx) {
 		return
 	}
 
@@ -1168,7 +1282,7 @@ const (
 )
 
 var (
-	parseModifyMsgRegExp          = regexp.MustCompile(`^s(\/(?:` + modifyIDPattern + `)?\/)(.*)`)
+	parseModifyMsgRegExp          = regexp.MustCompile(`(?s)^s(\/(?:` + modifyIDPattern + `)?\/)(.*)`)
 	parseReactionToMsgRegExp      = regexp.MustCompile(`^\@\@(` + quoteIDPattern + `)\s+([\-\+]):(\S+):\s*$`)
 	parseSelfQuoteMsgRegExp       = regexp.MustCompile(`(?s)^\@\@(` + quoteIDPattern + `)\s+>(?:([1-9][0-9]*)([lLwWcC]))?\@\s+(.*)`)
 	parseCrossQuoteMsgRegExp      = regexp.MustCompile(`(?s)^\@\@(` + quoteIDPattern + `)\s+>(?:([1-9][0-9]*)([lLwWcC]))?\@\@(` + quoteIDPattern + `)\s+(.*)`)
@@ -1415,6 +1529,32 @@ func (u *User) resolveReactionTarget(channelID, token string) (string, string, b
 	return resolved, repliedID, true
 }
 
+func applyReactionAction(ctx context.Context, s Server, u *User, br bridge.Bridger, query, channelID, msgID, repliedID, action, emoji string) {
+	if action == "-" {
+		err := br.RemoveReaction(ctx, msgID, emoji)
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
+		if err != nil {
+			sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be removed: "+err.Error())
+		}
+
+		return
+	}
+
+	err := br.AddReaction(ctx, msgID, emoji)
+	if u.isSessionStale(br, ctx) {
+		return
+	}
+
+	if err != nil {
+		sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be added: "+err.Error())
+	} else if strings.HasPrefix(query, "#") {
+		u.addRepliedThread(channelID, repliedID)
+	}
+}
+
 func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) bool {
 	if !strings.HasPrefix(msg.Trailing, "@@") {
 		return false
@@ -1455,21 +1595,7 @@ func parseReactionToMsg(s Server, u *User, msg *irc.Message, channelID string) b
 		return false
 	}
 
-	if action == "-" {
-		err := br.RemoveReaction(u.ctx, msgID, emoji)
-		if err != nil {
-			sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be removed: "+err.Error())
-		}
-
-		return true
-	}
-
-	err := br.AddReaction(u.ctx, msgID, emoji)
-	if err != nil {
-		sendDeliveryError(s, u, query, "reaction: "+emoji+" could not be added: "+err.Error())
-	} else if strings.HasPrefix(query, "#") {
-		u.addRepliedThread(channelID, repliedID)
-	}
+	applyReactionAction(u.sessionContext(), s, u, br, query, channelID, msgID, repliedID, action, emoji)
 
 	return true
 }
@@ -1591,7 +1717,13 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, targetID string, isDM b
 		return false
 	}
 
-	err := br.ModifyPost(u.ctx, msgID, text)
+	ctx := u.sessionContext()
+
+	err := br.ModifyPost(ctx, msgID, text)
+	if u.isSessionStale(br, ctx) {
+		return true
+	}
+
 	if err != nil {
 		// probably a wrong id, just put it through as normally
 		if !useLast && isModifyFallthroughErr(br, msgID, text, err) {
@@ -1612,20 +1744,62 @@ func parseModifyMsg(s Server, u *User, msg *irc.Message, targetID string, isDM b
 		// The message is deleted, s// and s/!!/ go back to the one sent before it.
 		u.forgetMsgLast(targetID, msgID)
 	} else if !useLast {
-		u.setMsgLast(targetID, msgID, "")
+		if !recordModifiedMsgLast(ctx, u, br, targetID, msgID, isDM) {
+			return true
+		}
 	}
 
-	saveModifiedLastViewed(u, br, targetID, isDM)
+	saveModifiedLastViewed(ctx, u, br, targetID, isDM)
 
 	return true
 }
 
-func saveModifiedLastViewed(u *User, br bridge.Bridger, targetID string, isDM bool) {
+func recordModifiedMsgLast(ctx context.Context, u *User, br bridge.Bridger, targetID, msgID string, isDM bool) bool {
+	existingThreadID := ""
+	if !isDM && !u.isLastSentMsgID(targetID, msgID) {
+		existingThreadID = resolveModifiedThreadRoot(ctx, br, targetID, msgID)
+		if u.isSessionStale(br, ctx) {
+			return false
+		}
+	}
+
+	u.setMsgLast(targetID, msgID, existingThreadID)
+
+	return true
+}
+
+func (u *User) isLastSentMsgID(targetID, msgID string) bool {
+	u.msgLastMutex.RLock()
+	last, ok := u.msgLast[targetID]
+	u.msgLastMutex.RUnlock()
+
+	return ok && last[0] == msgID
+}
+
+func resolveModifiedThreadRoot(ctx context.Context, br bridge.Bridger, channelID, msgID string) string {
+	pg, ok := br.(bridge.PostGetter)
+	if !ok {
+		return ""
+	}
+
+	post, err := pg.GetPost(ctx, channelID, msgID)
+	if err != nil || post == nil || post.ParentID == "" || post.ParentID == msgID {
+		return ""
+	}
+
+	return post.ParentID
+}
+
+func saveModifiedLastViewed(ctx context.Context, u *User, br bridge.Bridger, targetID string, isDM bool) {
 	lastViewedChID := targetID
 	if isDM {
-		lastViewedChID = br.GetDMChannelID(u.ctx, targetID)
+		lastViewedChID = br.GetDMChannelID(ctx, targetID)
 		if lastViewedChID == "" {
-			lastViewedChID = br.GetChannelID(u.ctx, targetID, "")
+			lastViewedChID = br.GetChannelID(ctx, targetID, "")
+		}
+
+		if u.isSessionStale(br, ctx) {
+			return
 		}
 	}
 
@@ -1673,6 +1847,29 @@ func parseThreadID(u *User, msg *irc.Message, channelID string) (string, string)
 	}
 }
 
+func finishSentReplyMeta(ctx context.Context, u *User, br bridge.Bridger, channelID, peerNick, msgID, threadID, repliedID string, toUser bool) {
+	u.touchActivity()
+	u.setMsgLast(channelID, msgID, threadID)
+	u.recordSentIDs(ctx, br, channelID, msgID, threadID, toUser)
+
+	if !toUser {
+		u.addRepliedThread(channelID, repliedID)
+		u.saveLastViewedAt(channelID)
+	} else {
+		dmChID := br.GetChannelID(ctx, channelID, "")
+		if u.isSessionStale(br, ctx) {
+			return
+		}
+
+		u.saveLastViewedAt(dmChID)
+		u.maybePushDMTopicForUser(ctx, br, channelID, peerNick)
+	}
+
+	if br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext {
+		u.prefixContext(channelID, msgID, threadID, "posted_self")
+	}
+}
+
 func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, toUser bool) bool {
 	threadID, text := parseThreadID(u, msg, channelID)
 	if threadID == "" {
@@ -1689,14 +1886,20 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		return false
 	}
 
+	ctx := u.sessionContext()
+
 	var (
 		msgID string
 		err   error
 	)
 	if toUser {
-		msgID, err = br.MsgUserThread(u.ctx, channelID, threadID, text)
+		msgID, err = br.MsgUserThread(ctx, channelID, threadID, text)
 	} else {
-		msgID, err = br.MsgChannelThread(u.ctx, channelID, threadID, text)
+		msgID, err = br.MsgChannelThread(ctx, channelID, threadID, text)
+	}
+
+	if u.isSessionStale(br, ctx) {
+		return true
 	}
 
 	if err != nil {
@@ -1715,21 +1918,7 @@ func threadMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string,
 		return false
 	}
 
-	u.touchActivity()
-	u.setMsgLast(channelID, msgID, threadID)
-	u.recordSentIDs(channelID, msgID, threadID, toUser)
-
-	if !toUser {
-		u.addRepliedThread(channelID, threadID)
-		u.saveLastViewedAt(channelID)
-	} else {
-		u.saveLastViewedAt(br.GetChannelID(u.ctx, channelID, ""))
-		u.maybePushDMTopicForUser(channelID, msg.Params[0])
-	}
-
-	if br.BridgeConfig().PrefixContext || br.BridgeConfig().SuffixContext {
-		u.prefixContext(channelID, msgID, threadID, "posted_self")
-	}
+	finishSentReplyMeta(ctx, u, br, channelID, msg.Params[0], msgID, threadID, threadID, toUser)
 
 	return true
 }
@@ -2050,7 +2239,6 @@ func formatQuotedMessage(post *bridge.QuotedPost, replyText, quoteAuthor, protoc
 	return quotedBlock + "\n\n" + replyText
 }
 
-//nolint:funlen
 func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, toUser bool) bool {
 	pq, matched := parseQuoteMsg(u, msg, channelID)
 	if !matched {
@@ -2075,6 +2263,7 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		return false
 	}
 
+	ctx := u.sessionContext()
 	brCfg := br.BridgeConfig()
 	threaded := pq.forceThreaded || (!pq.forceUnthreaded && brCfg.QuoteThreaded)
 
@@ -2086,12 +2275,16 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 
 	if qs, ok := br.(bridge.QuoteSender); ok {
 		if toUser {
-			msgID, threadRootID, err = qs.MsgUserQuote(u.ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
+			msgID, threadRootID, err = qs.MsgUserQuote(ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
 		} else {
-			msgID, threadRootID, err = qs.MsgChannelQuote(u.ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
+			msgID, threadRootID, err = qs.MsgChannelQuote(ctx, channelID, pq.threadID, pq.postID, threaded, pq.text)
 		}
 	} else {
-		msgID, threadRootID, err = sendMarkdownQuote(u, br, channelID, pq, threaded, toUser)
+		msgID, threadRootID, err = sendMarkdownQuote(ctx, u, br, channelID, pq, threaded, toUser)
+	}
+
+	if u.isSessionStale(br, ctx) {
+		return true
 	}
 
 	if err != nil {
@@ -2100,26 +2293,28 @@ func quoteMsgChannelUser(s Server, u *User, msg *irc.Message, channelID string, 
 		return true
 	}
 
-	u.touchActivity()
-	u.setMsgLast(channelID, msgID, threadRootID)
-	u.recordSentIDs(channelID, msgID, threadRootID, toUser)
-
-	if !toUser {
-		u.addRepliedThread(channelID, threadOrMsgID(threadRootID, msgID))
-		u.saveLastViewedAt(channelID)
-	} else {
-		u.saveLastViewedAt(br.GetChannelID(u.ctx, channelID, ""))
-		u.maybePushDMTopicForUser(channelID, msg.Params[0])
-	}
-
-	if brCfg.PrefixContext || brCfg.SuffixContext {
-		u.prefixContext(channelID, msgID, threadRootID, "posted_self")
-	}
+	finishSentReplyMeta(ctx, u, br, channelID, msg.Params[0], msgID, threadRootID, threadOrMsgID(threadRootID, msgID), toUser)
 
 	return true
 }
 
-func sendMarkdownQuote(u *User, br bridge.Bridger, channelID string, pq parsedQuote, threaded, toUser bool) (string, string, error) {
+func resolveQuoteThreadRoot(pq parsedQuote, quotedPost *bridge.QuotedPost, threaded bool) string {
+	if !threaded {
+		return ""
+	}
+
+	if pq.threadID != "" {
+		return pq.threadID
+	}
+
+	if quotedPost.ParentID != "" {
+		return quotedPost.ParentID
+	}
+
+	return pq.postID
+}
+
+func sendMarkdownQuote(ctx context.Context, u *User, br bridge.Bridger, channelID string, pq parsedQuote, threaded, toUser bool) (string, string, error) {
 	pg, ok := br.(bridge.PostGetter)
 	if !ok {
 		return "", "", errors.New("quoting is not supported on this bridge")
@@ -2127,10 +2322,17 @@ func sendMarkdownQuote(u *User, br bridge.Bridger, channelID string, pq parsedQu
 
 	lookupChannelID := channelID
 	if toUser {
-		lookupChannelID = br.GetDMChannelID(u.ctx, channelID)
+		lookupChannelID = br.GetDMChannelID(ctx, channelID)
+		if u.isSessionStale(br, ctx) {
+			return "", "", context.Canceled
+		}
 	}
 
-	quotedPost, err := pg.GetPost(u.ctx, lookupChannelID, pq.postID)
+	quotedPost, err := pg.GetPost(ctx, lookupChannelID, pq.postID)
+	if u.isSessionStale(br, ctx) {
+		return "", "", context.Canceled
+	}
+
 	if err != nil {
 		return "", "", err
 	}
@@ -2149,30 +2351,19 @@ func sendMarkdownQuote(u *User, br bridge.Bridger, channelID string, pq parsedQu
 		br.FormatterConfig().Unicode,
 	)
 
-	threadRootID := ""
-
-	if threaded {
-		if pq.threadID != "" {
-			threadRootID = pq.threadID
-		} else {
-			threadRootID = pq.postID
-			if quotedPost.ParentID != "" {
-				threadRootID = quotedPost.ParentID
-			}
-		}
-	}
+	threadRootID := resolveQuoteThreadRoot(pq, quotedPost, threaded)
 
 	var msgID string
 
 	switch {
 	case toUser && threadRootID != "":
-		msgID, err = br.MsgUserThread(u.ctx, channelID, threadRootID, formatted)
+		msgID, err = br.MsgUserThread(ctx, channelID, threadRootID, formatted)
 	case toUser:
-		msgID, err = br.MsgUser(u.ctx, channelID, formatted)
+		msgID, err = br.MsgUser(ctx, channelID, formatted)
 	case threadRootID != "":
-		msgID, err = br.MsgChannelThread(u.ctx, channelID, threadRootID, formatted)
+		msgID, err = br.MsgChannelThread(ctx, channelID, threadRootID, formatted)
 	default:
-		msgID, err = br.MsgChannel(u.ctx, channelID, formatted)
+		msgID, err = br.MsgChannel(ctx, channelID, formatted)
 	}
 
 	return msgID, threadRootID, err
@@ -2192,7 +2383,11 @@ func quoteMsgUser(s Server, u *User, msg *irc.Message, toUser string) bool {
 func CmdQuit(s Server, u *User, msg *irc.Message) error {
 	partMsg := msg.Trailing
 
-	_ = s.EncodeMessage(u, irc.QUIT, []string{}, partMsg)
+	_ = u.Encode(&irc.Message{
+		Prefix:   u.Prefix(),
+		Command:  irc.QUIT,
+		Trailing: partMsg,
+	})
 	_ = s.EncodeMessage(u, irc.ERROR, []string{}, "You will be missed.")
 
 	s.Quit(u, partMsg)
@@ -2213,7 +2408,7 @@ func getTargetChannelID(s Server, u *User, channelName string) string {
 	toUserID := toUser.getUser()
 
 	if br := u.currentBridge(); br != nil {
-		dmChannelID := br.GetDMChannelID(u.ctx, toUserID)
+		dmChannelID := br.GetDMChannelID(u.sessionContext(), toUserID)
 		if dmChannelID != "" {
 			return dmChannelID
 		}
@@ -2251,7 +2446,7 @@ func resolveThreadTarget(s Server, u *User, channelName, threadID string) (strin
 		return "@@" + postID, nil
 	}
 
-	postChannelID := br.GetPostChannelID(u.ctx, postID)
+	postChannelID := br.GetPostChannelID(u.sessionContext(), postID)
 	if targetChannelID != "" && postChannelID == targetChannelID {
 		return "@@" + postID, nil
 	}
@@ -2309,15 +2504,101 @@ func CmdTagMsg(s Server, u *User, msg *irc.Message) error {
 	}
 
 	if br := u.currentBridge(); br != nil {
-		br.SendTyping(u.ctx, target)
+		br.SendTyping(u.sessionContext(), target)
 	}
 
 	return nil
 }
 
+func cmdTopicChannel(ctx context.Context, s Server, u *User, br bridge.Bridger, ch Channel, channelname string, msg *irc.Message) error {
+	if msg.Trailing != "" || msg.EmptyTrailing {
+		rawOld := br.Topic(ctx, ch.ID())
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
+
+		newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
+
+		err := br.SetTopic(ctx, ch.ID(), newTopic)
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
+
+		if err != nil {
+			return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
+		}
+
+		ch.Topic(u, u.formatTopic(newTopic))
+
+		return nil
+	}
+
+	t := ch.GetTopic()
+	if t == "" {
+		return u.Encode(&irc.Message{
+			Prefix:   s.Prefix(),
+			Params:   []string{u.getNick(), channelname},
+			Command:  irc.RPL_NOTOPIC,
+			Trailing: "No topic is set",
+		})
+	}
+
+	return u.Encode(&irc.Message{
+		Prefix:   s.Prefix(),
+		Params:   []string{u.getNick(), channelname},
+		Command:  irc.RPL_TOPIC,
+		Trailing: t,
+	})
+}
+
+func cmdTopicDM(ctx context.Context, s Server, u *User, br bridge.Bridger, toUser *User, channelname string, msg *irc.Message) error {
+	dmChannelID := br.GetDMChannelID(ctx, toUser.getUser())
+	if u.isSessionStale(br, ctx) {
+		return nil
+	}
+
+	if dmChannelID == "" {
+		return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), channelname}, "No such nick/channel")
+	}
+
+	if msg.Trailing != "" || msg.EmptyTrailing {
+		rawOld := br.Topic(ctx, dmChannelID)
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
+
+		newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
+
+		err := br.SetTopic(ctx, dmChannelID, newTopic)
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
+
+		if err != nil {
+			return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
+		}
+
+		_ = u.pushDMTopic(dmChannelID, toUser.getNick(), newTopic, true)
+
+		return nil
+	}
+
+	rawTopic := br.Topic(ctx, dmChannelID)
+	if u.isSessionStale(br, ctx) {
+		return nil
+	}
+
+	t := u.formatTopic(rawTopic)
+	u.recordDMTopic(dmChannelID, t)
+
+	if t == "" {
+		return s.EncodeMessage(u, irc.RPL_NOTOPIC, []string{u.getNick(), channelname}, "No topic is set")
+	}
+
+	return s.EncodeMessage(u, irc.RPL_TOPIC, []string{u.getNick(), channelname}, t)
+}
+
 // CmdTopic is a handler for the /TOPIC command.
-//
-//nolint:funlen,gocyclo
 func CmdTopic(s Server, u *User, msg *irc.Message) error {
 	channelname := msg.Params[0]
 
@@ -2330,67 +2611,14 @@ func CmdTopic(s Server, u *User, msg *irc.Message) error {
 		msg.Trailing = strings.Join(msg.Params[1:], " ")
 	}
 
-	if ch, exists := s.HasChannel(channelname); exists { //nolint:nestif
-		if msg.Trailing != "" || msg.EmptyTrailing {
-			rawOld := br.Topic(u.ctx, ch.ID())
-			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
+	ctx := u.sessionContext()
 
-			err := br.SetTopic(u.ctx, ch.ID(), newTopic)
-			if err != nil {
-				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
-			}
-
-			ch.Topic(u, u.formatTopic(newTopic))
-		} else {
-			t := ch.GetTopic()
-			if t == "" {
-				return u.Encode(&irc.Message{
-					Prefix:   s.Prefix(),
-					Params:   []string{u.getNick(), channelname},
-					Command:  irc.RPL_NOTOPIC,
-					Trailing: "No topic is set",
-				})
-			}
-
-			return u.Encode(&irc.Message{
-				Prefix:   s.Prefix(),
-				Params:   []string{u.getNick(), channelname},
-				Command:  irc.RPL_TOPIC,
-				Trailing: t,
-			})
-		}
-
-		return nil
+	if ch, exists := s.HasChannel(channelname); exists {
+		return cmdTopicChannel(ctx, s, u, br, ch, channelname, msg)
 	}
 
-	if toUser, exists := s.HasUser(channelname); exists { //nolint:nestif
-		dmChannelID := br.GetDMChannelID(u.ctx, toUser.getUser())
-		if dmChannelID == "" {
-			return s.EncodeMessage(u, irc.ERR_NOSUCHNICK, []string{nickOrStar(u), channelname}, "No such nick/channel")
-		}
-
-		if msg.Trailing != "" || msg.EmptyTrailing {
-			rawOld := br.Topic(u.ctx, dmChannelID)
-			newTopic := u.mergeTopicEdit(rawOld, msg.Trailing)
-
-			err := br.SetTopic(u.ctx, dmChannelID, newTopic)
-			if err != nil {
-				return s.EncodeMessage(u, irc.ERR_CHANOPRIVSNEEDED, []string{nickOrStar(u), channelname}, err.Error())
-			}
-
-			_ = u.pushDMTopic(dmChannelID, toUser.getNick(), newTopic, true)
-
-			return nil
-		}
-
-		t := u.formatTopic(br.Topic(u.ctx, dmChannelID))
-		u.recordDMTopic(dmChannelID, t)
-
-		if t == "" {
-			return s.EncodeMessage(u, irc.RPL_NOTOPIC, []string{u.getNick(), channelname}, "No topic is set")
-		}
-
-		return s.EncodeMessage(u, irc.RPL_TOPIC, []string{u.getNick(), channelname}, t)
+	if toUser, exists := s.HasUser(channelname); exists {
+		return cmdTopicDM(ctx, s, u, br, toUser, channelname, msg)
 	}
 
 	if strings.HasPrefix(channelname, "#") || strings.HasPrefix(channelname, "&") {
@@ -2429,8 +2657,14 @@ func CmdWho(s Server, u *User, msg *irc.Message) error {
 	br := u.currentBridge()
 
 	var statuses map[string]string
+
 	if br != nil {
-		statuses, _ = br.StatusUsers(u.ctx)
+		ctx := u.sessionContext()
+
+		statuses, _ = br.StatusUsers(ctx)
+		if u.isSessionStale(br, ctx) {
+			return nil
+		}
 	}
 
 	prefix := s.Prefix()
@@ -2520,7 +2754,7 @@ func sanitizeIRCTrailing(s string) string {
 //
 //nolint:funlen,gocognit,gocyclo
 func CmdWhois(s Server, u *User, msg *irc.Message) error {
-	who := msg.Params[0]
+	who := cmp.Or(msg.Trailing, msg.Params[len(msg.Params)-1])
 	if other, ok := s.HasUser(who); ok { //nolint:nestif
 		br := u.currentBridge()
 		myNick := u.getNick()
@@ -2571,8 +2805,14 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 			}
 		}
 
+		ctx := u.sessionContext()
+
 		if br != nil && !isLocalService {
-			remoteChannels, err := br.GetUserChannels(u.ctx, otherUserID)
+			remoteChannels, err := br.GetUserChannels(ctx, otherUserID)
+			if u.isSessionStale(br, ctx) {
+				return nil
+			}
+
 			if err == nil {
 				for _, name := range remoteChannels {
 					cleanName := strings.TrimPrefix(name, "#")
@@ -2627,11 +2867,17 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		)
 
 		if br != nil && !isLocalService {
-			otherUser = br.GetUser(u.ctx, otherUserID)
+			otherUser = br.GetUser(ctx, otherUserID)
+			if u.isSessionStale(br, ctx) {
+				return nil
+			}
 
 			if otherUser != nil && otherUser.User != "" {
 				if detailer, ok := br.(bridge.UserDetailer); ok {
-					details = detailer.UserDetails(u.ctx, otherUserID)
+					details = detailer.UserDetails(ctx, otherUserID)
+					if u.isSessionStale(br, ctx) {
+						return nil
+					}
 				}
 			}
 		}
@@ -2720,7 +2966,10 @@ func CmdWhois(s Server, u *User, msg *irc.Message) error {
 		}
 
 		if br != nil && !isLocalService {
-			status, _ := br.StatusUser(u.ctx, otherUserID)
+			status, _ := br.StatusUser(ctx, otherUserID)
+			if u.isSessionStale(br, ctx) {
+				return nil
+			}
 
 			if status != "" {
 				if !br.IsOnline(status) {

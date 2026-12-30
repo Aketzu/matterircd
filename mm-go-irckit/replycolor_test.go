@@ -148,7 +148,7 @@ func deliverReplyColorTest(t *testing.T, u *User, br bridge.Bridger, rc *recordN
 		}}
 
 		if kind == "scrollback" {
-			dispatchHistoricalEvent(u, br, nil, event, "", nil, false)
+			dispatchHistoricalEvent(u.sessionContext(), u, br, nil, event, "", nil, false)
 			break
 		}
 
@@ -174,7 +174,7 @@ func TestReplyContextColorOutput(t *testing.T) {
 
 			// Resets from inline code and shortened replies do not end the context color.
 			out = deliverReplyColorTest(t, u, br, rc, kind, " (re @alice: run `foo` now\x0f ...)")
-			assert.Contains(t, out, "\x0f\x0314` now\x0f\x0314 ...)\x03\r\n")
+			assert.Contains(t, out, "\x0f\x0314`\x0314 now\x0f\x0314 ...)\x03\r\n")
 			assert.Equal(t, strings.Count(out, "\x0f"), strings.Count(out, "\x0f\x0314"))
 
 			// Every line of a wrapped context is colored, without leftovers from splitting twice.
@@ -235,7 +235,7 @@ func TestReplyContextColorKeepsBodyFormatting(t *testing.T) {
 func TestReplyContextColorSkippedInSearch(t *testing.T) {
 	u, br, rc := newReplyColorTestBridge(t, replyColorTestConfig)
 
-	dispatchHistoricalEvent(u, br, nil, &bridge.Event{Type: "channel_message", Data: &bridge.ChannelMessageEvent{
+	dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{Type: "channel_message", Data: &bridge.ChannelMessageEvent{
 		ChannelID: "C1", Sender: replyColorTestSender(), MessageID: "m2", ParentID: "m1", Text: "port 14 (re @alice: hello)", CreateAt: 1700000000000,
 	}}, "", []*regexp.Regexp{regexp.MustCompile("(14)")}, false)
 	assert.Contains(t, rc.take(), "port \x0214\x02 (re @alice: hello)\r\n")

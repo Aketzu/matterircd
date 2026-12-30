@@ -2,7 +2,7 @@ package irckit
 
 import (
 	"bytes"
-	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -496,7 +496,10 @@ func (u *User) hasOtherIDWithPrefix(channelID, prefix, excludeID string) bool {
 }
 
 func (u *User) currentShortIDTarget() (*bolt.DB, string, []byte, bool) {
-	br := u.currentBridge()
+	return u.shortIDTargetFor(u.currentBridge())
+}
+
+func (u *User) shortIDTargetFor(br bridge.Bridger) (*bolt.DB, string, []byte, bool) {
 	if br == nil {
 		return nil, "", nil, false
 	}
@@ -734,12 +737,28 @@ func (u *User) collectShortIDMatches(channelID, prefix string) ([]string, bool) 
 	u.shortIDMu.Unlock()
 
 	if done {
-		return matches, len(matches) == 1 && matches[0] == prefix
+		if len(matches) == 1 && matches[0] == prefix {
+			return matches, true
+		}
+
+		if u.hasExactShortIDDB(channelID, prefix) {
+			return []string{prefix}, true
+		}
+
+		return matches, false
 	}
 
 	u.scanShortIDsDB(channelID, prefix, addMatch)
 
-	return matches, len(matches) == 1 && matches[0] == prefix
+	if len(matches) == 1 && matches[0] == prefix {
+		return matches, true
+	}
+
+	if len(matches) >= shortIDMaxAmbigMatches && u.hasExactShortIDDB(channelID, prefix) {
+		return []string{prefix}, true
+	}
+
+	return matches, false
 }
 
 func (u *User) scanShortIDsDB(channelID, prefix string, addMatch func(string) bool) {
@@ -962,12 +981,37 @@ func (u *User) resolveShortID(channelID, raw string) (string, error) {
 	return "", nil
 }
 
-func (u *User) recordSentIDs(channelID, msgID, parentID string, toUser bool) {
+func (u *User) resolveSentDMKey(ctx context.Context, br bridge.Bridger, channelID string) (string, bool) {
+	dmKey := br.GetDMChannelID(ctx, channelID)
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if dmKey != "" {
+		return dmKey, true
+	}
+
+	dmKey = br.GetChannelID(ctx, channelID, "")
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if dmKey != "" {
+		return dmKey, true
+	}
+
+	return channelID, true
+}
+
+func (u *User) recordSentIDs(ctx context.Context, br bridge.Bridger, channelID, msgID, parentID string, toUser bool) {
 	key := channelID
 
-	if toUser {
-		if br := u.currentBridge(); br != nil {
-			key = cmp.Or(br.GetDMChannelID(u.ctx, channelID), br.GetChannelID(u.ctx, channelID, ""), channelID)
+	if toUser && br != nil {
+		var ok bool
+
+		key, ok = u.resolveSentDMKey(ctx, br, channelID)
+		if !ok {
+			return
 		}
 	}
 
@@ -1132,6 +1176,10 @@ func putChannelShortIDs(chBucket *bolt.Bucket, entries map[string]int64) error {
 }
 
 func (u *User) flushShortIDs() {
+	u.flushShortIDsFor(u.currentBridge())
+}
+
+func (u *User) flushShortIDsFor(br bridge.Bridger) {
 	u.shortIDFlushMu.Lock()
 	defer u.shortIDFlushMu.Unlock()
 
@@ -1140,7 +1188,7 @@ func (u *User) flushShortIDs() {
 		return
 	}
 
-	db, proto, bucket, ok := u.currentShortIDTarget()
+	db, proto, bucket, ok := u.shortIDTargetFor(br)
 	if !ok {
 		u.finishShortIDFlush(pending, nil, false)
 		return
@@ -1181,6 +1229,8 @@ func (u *User) flushShortIDs() {
 
 		return nil
 	})
+	recordBoltShortIDFlush(err)
+
 	if err != nil {
 		logger.Debugf("short IDs flush failed: %v", err)
 		u.finishShortIDFlush(pending, nil, true)
@@ -1245,6 +1295,9 @@ func (u *User) clearChannelShortIDs(channelID string) {
 }
 
 func (u *User) clearAllShortIDs() {
+	u.shortIDFlushMu.Lock()
+	defer u.shortIDFlushMu.Unlock()
+
 	u.shortIDMu.Lock()
 	clear(u.shortIDs)
 	u.shortIDInFlight = nil

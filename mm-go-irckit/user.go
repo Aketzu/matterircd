@@ -121,6 +121,95 @@ type userSession struct {
 	clientUser          string
 	clientHost          string
 	clientReal          string
+
+	serviceWg         sync.WaitGroup
+	serviceSemOnce    sync.Once
+	serviceCmdSem     chan struct{}
+	serviceControlSem chan struct{}
+}
+
+const (
+	maxConcurrentServiceCommands = 8
+	maxConcurrentControlCommands = 4
+	serviceCmdLogin              = "login"
+	serviceCmdLogout             = "logout"
+)
+
+func (u *User) serviceSemaphores() (chan struct{}, chan struct{}) {
+	if u == nil || u.userSession == nil {
+		return nil, nil
+	}
+
+	u.serviceSemOnce.Do(func() {
+		if u.serviceCmdSem == nil {
+			u.serviceCmdSem = make(chan struct{}, maxConcurrentServiceCommands)
+		}
+
+		if u.serviceControlSem == nil {
+			u.serviceControlSem = make(chan struct{}, maxConcurrentControlCommands)
+		}
+	})
+
+	return u.serviceCmdSem, u.serviceControlSem
+}
+
+func isControlServiceCommand(raw string) bool {
+	cleaned := utils.StripIRCFormatting(raw)
+
+	args, err := parseCommandString(cleaned)
+	if err == nil && len(args) > 0 {
+		cmd := strings.ToLower(args[0])
+
+		return cmd == serviceCmdLogin || cmd == serviceCmdLogout
+	}
+
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return false
+	}
+
+	cmd := strings.ToLower(strings.Trim(fields[0], `"'`))
+
+	return cmd == serviceCmdLogin || cmd == serviceCmdLogout
+}
+
+func (u *User) startServiceCommand(service string, toUser *User, rawTrailing string) {
+	if u == nil || u.userSession == nil {
+		go u.handleServiceBot(service, toUser, rawTrailing)
+		return
+	}
+
+	cmdSem, controlSem := u.serviceSemaphores()
+
+	sem := cmdSem
+	if isControlServiceCommand(rawTrailing) {
+		sem = controlSem
+	}
+
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		default:
+			u.MsgUser(toUser, "too many service commands in flight, please wait")
+			return
+		}
+	}
+
+	u.serviceWg.Go(func() {
+		if sem != nil {
+			defer func() { <-sem }()
+		}
+
+		u.handleServiceBot(service, toUser, rawTrailing)
+	})
+}
+
+func (u *User) waitServiceCommands() {
+	if u == nil || u.userSession == nil {
+		return
+	}
+
+	u.serviceWg.Wait()
 }
 
 func (u *User) getNick() string {
@@ -766,6 +855,8 @@ func (u *User) processOutboundWrite(item *outboundWrite, batchErr error, bf buff
 	*dirty = true
 	*batchMsgs++
 
+	u.recordIRCLineSent(msg.Command)
+
 	return nil
 }
 
@@ -799,6 +890,10 @@ func (u *User) writeDirectSanitized(msg *irc.Message, skipLog bool) error {
 	err := u.Conn.Encode(msg)
 	u.recordWriteErr(err)
 
+	if err == nil {
+		u.recordIRCLineSent(msg.Command)
+	}
+
 	return err
 }
 
@@ -817,6 +912,7 @@ func (u *User) enqueueTimeout() time.Duration {
 func (u *User) disconnectWedgedClient(timeout time.Duration) error {
 	err := errWriteQueueFull
 	if u.lastWriteErr.CompareAndSwap(nil, &err) {
+		recordWriteQueueDrop()
 		logger.Warnf("closing wedged IRC client: outbound write queue full for %s", timeout)
 
 		_, _ = u.stopWriteLoop()
@@ -868,6 +964,8 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 
 	select {
 	case ch <- item:
+		recordWriteQueueDepth(len(ch))
+
 		if u.writeStopped.Load() {
 			return errWriteClosed
 		}
@@ -899,6 +997,8 @@ func (u *User) enqueueLockedWithCancel(ch chan outboundWrite, stop, ctxDone, can
 
 	select {
 	case ch <- item:
+		recordWriteQueueDepth(len(ch))
+
 		if u.writeStopped.Load() {
 			return errWriteClosed
 		}
@@ -2066,7 +2166,7 @@ func isLoginToken(s string) bool {
 	cleaned := utils.StripIRCFormatting(s)
 	trimmed := strings.Trim(strings.TrimSpace(cleaned), `"'`)
 
-	return strings.EqualFold(trimmed, "login")
+	return strings.EqualFold(trimmed, serviceCmdLogin)
 }
 
 func isSensitiveServiceTrailing(trailing string) bool {
@@ -2095,6 +2195,11 @@ func isSensitiveIncomingMsg(msg *irc.Message) bool {
 	}
 }
 
+const (
+	capServerTime = "server-time"
+	redactedParam = "<redacted>"
+)
+
 func redactIncomingMsg(msg *irc.Message) *irc.Message {
 	if !isSensitiveIncomingMsg(msg) {
 		return msg
@@ -2102,16 +2207,26 @@ func redactIncomingMsg(msg *irc.Message) *irc.Message {
 
 	cmd, params := unwrapIncomingCommand(msg)
 	redacted := *msg
+	hasTags := strings.HasPrefix(msg.Command, "@")
 
 	if cmd == irc.PASS {
-		redacted.Params = []string{"<redacted>"}
+		if hasTags {
+			redacted.Params = []string{irc.PASS, redactedParam}
+		} else {
+			redacted.Params = []string{redactedParam}
+		}
+
 		redacted.Trailing = ""
 
 		return &redacted
 	}
 
 	if len(params) > 0 {
-		redacted.Params = []string{params[0]}
+		if hasTags {
+			redacted.Params = []string{cmd, params[0]}
+		} else {
+			redacted.Params = []string{params[0]}
+		}
 	}
 
 	redacted.Trailing = "login [redacted]"
@@ -2139,7 +2254,7 @@ func (u *User) HasCapability(capability string) bool {
 		return false
 	}
 
-	if capability == "server-time" && (u.cfg == nil || !u.cfg.Current().ServerTime) {
+	if capability == capServerTime && (u.cfg == nil || !u.cfg.Current().ServerTime) {
 		return false
 	}
 
@@ -2240,7 +2355,8 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 		return strings.Contains(lower, "sgnl://linkdevice") ||
 			strings.Contains(lower, "link whatsapp device with qr:") ||
-			strings.Contains(lower, "whatsapp pairing code:")
+			strings.Contains(lower, "whatsapp pairing code:") ||
+			strings.Contains(lower, "and enter code ")
 	}
 
 	if msg.Command != irc.PRIVMSG || msg.Host != "service" {
@@ -2253,7 +2369,7 @@ func isSensitiveServiceMsg(msg *irc.Message) bool {
 
 	lower := strings.ToLower(strings.TrimSpace(msg.Trailing))
 
-	return (lower != "login ok" && strings.HasPrefix(lower, "login ")) ||
+	return (lower != "login ok" && !strings.HasPrefix(lower, "login ok ") && strings.HasPrefix(lower, "login ")) ||
 		strings.HasPrefix(lower, "link ") ||
 		strings.Contains(lower, "save this login password:") ||
 		strings.Contains(lower, "token") ||

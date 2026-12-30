@@ -68,6 +68,50 @@ func (m *Manager) ApplyConfig(mc config.MediaConfig, tlsFallback TLSFallback) er
 		return nil
 	}
 
+	// Validate and load TLS credentials before touching any healthy running listener.
+	tlsCfg, tlsCloser, err := prepareMediaTLS(listenCfg, tlsFallback.LoadCertFn)
+	if err != nil {
+		if m.logger != nil {
+			m.logger.WithError(err).Errorf("media: failed to configure TLS for HTTP server on %s", listenCfg.bind)
+		}
+
+		if m.srv == nil {
+			m.disableAndWaitLocked()
+		}
+
+		return err
+	}
+
+	if m.srv != nil && bindsMayConflict(m.srvCfg.bind, m.listenAdr, listenCfg.bind) {
+		return m.applySameBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
+	}
+
+	return m.applyNewBindLocked(mc, listenCfg, tlsCfg, tlsCloser)
+}
+
+func (m *Manager) applyNewBindLocked(
+	mc config.MediaConfig,
+	listenCfg serverListenConfig,
+	tlsCfg *tls.Config,
+	tlsCloser func(),
+) error {
+	ln, listenErr := listenWithTLS(listenCfg.bind, tlsCfg)
+	if listenErr != nil {
+		if tlsCloser != nil {
+			tlsCloser()
+		}
+
+		if m.logger != nil {
+			m.logger.WithError(listenErr).Errorf("media: failed to bind HTTP server on %s", listenCfg.bind)
+		}
+
+		if m.srv == nil {
+			m.disableAndWaitLocked()
+		}
+
+		return listenErr
+	}
+
 	if m.srv != nil {
 		if m.logger != nil {
 			m.logger.Infof("media: listener config changed, restarting HTTP server on %s", listenCfg.bind)
@@ -76,16 +120,34 @@ func (m *Manager) ApplyConfig(mc config.MediaConfig, tlsFallback TLSFallback) er
 		m.stopListenerOnlyLocked()
 	}
 
-	ln, tlsCloser, err := openMediaListener(listenCfg, tlsFallback.LoadCertFn)
+	m.startServerLocked(mc, listenCfg, ln, tlsCloser)
+
+	return nil
+}
+
+func (m *Manager) applySameBindLocked(
+	mc config.MediaConfig,
+	listenCfg serverListenConfig,
+	tlsCfg *tls.Config,
+	tlsCloser func(),
+) error {
+	if m.logger != nil {
+		m.logger.Infof("media: listener config changed, restarting HTTP server on %s", listenCfg.bind)
+	}
+
+	m.stopListenerOnlyLocked()
+
+	ln, err := listenWithTLS(listenCfg.bind, tlsCfg)
 	if err != nil {
+		if tlsCloser != nil {
+			tlsCloser()
+		}
+
 		if m.logger != nil {
 			m.logger.WithError(err).Errorf("media: failed to bind HTTP server on %s", listenCfg.bind)
 		}
 
-		m.mu.Lock()
-		m.disableLocked()
-		m.mu.Unlock()
-		m.wg.Wait()
+		m.disableAndWaitLocked()
 
 		return err
 	}
@@ -93,6 +155,13 @@ func (m *Manager) ApplyConfig(mc config.MediaConfig, tlsFallback TLSFallback) er
 	m.startServerLocked(mc, listenCfg, ln, tlsCloser)
 
 	return nil
+}
+
+func (m *Manager) disableAndWaitLocked() {
+	m.mu.Lock()
+	m.disableLocked()
+	m.mu.Unlock()
+	m.wg.Wait()
 }
 
 func (m *Manager) startServerLocked(
@@ -118,7 +187,11 @@ func (m *Manager) startServerLocked(
 		MaxHeaderBytes:    httpMaxHeaderBytes,
 	}
 
+	serveDone := make(chan struct{})
+
 	m.srv = srv
+	m.ln = ln
+	m.serveDone = serveDone
 	m.srvCfg = listenCfg
 	m.tlsCloser = tlsCloser
 	m.listenAdr = actualAddr
@@ -132,12 +205,15 @@ func (m *Manager) startServerLocked(
 		m.logger.Infof("enabling media server: starting %s server on %s", proto, actualAddr)
 	}
 
-	go func(s *http.Server, l net.Listener) {
+	go func(s *http.Server, l net.Listener, done chan struct{}) {
 		serveErr := s.Serve(l)
+
+		close(done)
+
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			m.handleUnexpectedServeExit(s, serveErr)
 		}
-	}(srv, ln)
+	}(srv, ln, serveDone)
 }
 
 func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
@@ -153,6 +229,8 @@ func (m *Manager) handleUnexpectedServeExit(s *http.Server, serveErr error) {
 	}
 
 	m.srv = nil
+	m.ln = nil
+	m.serveDone = nil
 	m.listenAdr = ""
 
 	if m.tlsCloser != nil {
@@ -191,6 +269,16 @@ func (m *Manager) stopListenerOnlyLocked() {
 		}
 
 		m.srv = nil
+	}
+
+	if m.ln != nil {
+		_ = m.ln.Close()
+		m.ln = nil
+	}
+
+	if m.serveDone != nil {
+		<-m.serveDone
+		m.serveDone = nil
 	}
 
 	if m.tlsCloser != nil {
@@ -284,23 +372,41 @@ func resolveListenConfig(mc config.MediaConfig, fallback TLSFallback) serverList
 	return cfg
 }
 
-func openMediaListener(
-	cfg serverListenConfig,
-	loadCertFn func(certPath, keyPath string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error),
-) (net.Listener, func(), error) {
-	if !cfg.useTLS {
-		ln, err := net.Listen("tcp", cfg.bind)
-		if err != nil {
-			return nil, nil, err
-		}
+func isWildcardHost(host string) bool {
+	return host == "" || host == "0.0.0.0" || host == "::"
+}
 
-		return ln, nil, nil
+func bindsMayConflict(oldBind, oldActual, newBind string) bool {
+	newHost, newPort, err := net.SplitHostPort(newBind)
+	if err != nil || newPort == "" || newPort == "0" {
+		return false
 	}
 
-	var (
-		tlsCfg    *tls.Config
-		tlsCloser func()
-	)
+	if oldBind == newBind || oldActual == newBind {
+		return true
+	}
+
+	for _, prev := range []string{oldActual, oldBind} {
+		oldHost, oldPort, prevErr := net.SplitHostPort(prev)
+		if prevErr != nil || oldPort != newPort {
+			continue
+		}
+
+		if oldHost == newHost || isWildcardHost(oldHost) || isWildcardHost(newHost) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func prepareMediaTLS(
+	cfg serverListenConfig,
+	loadCertFn func(certPath, keyPath string) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), func(), error),
+) (*tls.Config, func(), error) {
+	if !cfg.useTLS {
+		return nil, nil, nil
+	}
 
 	if loadCertFn != nil {
 		getCert, closer, err := loadCertFn(cfg.certPath, cfg.keyPath)
@@ -308,31 +414,27 @@ func openMediaListener(
 			return nil, nil, fmt.Errorf("load media TLS keypair (%q, %q): %w", cfg.certPath, cfg.keyPath, err)
 		}
 
-		tlsCfg = &tls.Config{
+		return &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			GetCertificate: getCert,
-		}
-		tlsCloser = closer
-	} else {
-		cert, err := tls.LoadX509KeyPair(cfg.certPath, cfg.keyPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("load media TLS keypair (%q, %q): %w", cfg.certPath, cfg.keyPath, err)
-		}
-
-		tlsCfg = &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
-		}
+		}, closer, nil
 	}
 
-	ln, err := tls.Listen("tcp", cfg.bind, tlsCfg)
+	cert, err := tls.LoadX509KeyPair(cfg.certPath, cfg.keyPath)
 	if err != nil {
-		if tlsCloser != nil {
-			tlsCloser()
-		}
-
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("load media TLS keypair (%q, %q): %w", cfg.certPath, cfg.keyPath, err)
 	}
 
-	return ln, tlsCloser, nil
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, nil, nil
+}
+
+func listenWithTLS(bind string, tlsCfg *tls.Config) (net.Listener, error) {
+	if tlsCfg == nil {
+		return net.Listen("tcp", bind)
+	}
+
+	return tls.Listen("tcp", bind, tlsCfg)
 }

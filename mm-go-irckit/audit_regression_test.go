@@ -553,7 +553,7 @@ func TestWriteIRCMessageSanitizesCRLFAndNUL(t *testing.T) {
 	assert.NotContains(t, body, "\n")
 	assert.NotContains(t, body, "\x00")
 	assert.True(t, strings.HasPrefix(body, ":bad_nick__!u_1_name@h_ost_name @time=2026-12-20T00:00:00.000Z PRIVMSG"))
-	assert.Contains(t, body, "0.37.0 (abc)")
+	assert.Contains(t, body, "#chan__INJECT 0.37.0_(abc) :hello  QUIT :injected world")
 }
 
 func TestHandshakePostWelcomeEOFAbortsBeforePassLogin(t *testing.T) {
@@ -1156,7 +1156,7 @@ func TestChannelAndScrollbackMultilineCTCPActionFraming(t *testing.T) {
 		u.Srv.Add(bobUser)
 
 		bob := &bridge.UserInfo{User: "u-bob", Nick: "bob", Host: "mm.local"}
-		dispatchHistoricalEvent(u, br, nil, &bridge.Event{
+		dispatchHistoricalEvent(u.sessionContext(), u, br, nil, &bridge.Event{
 			Type: "direct_message",
 			Data: &bridge.DirectMessageEvent{
 				ChannelID: "dm-bob",

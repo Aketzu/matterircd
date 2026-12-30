@@ -6,9 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
-	"time"
 )
+
+// RequiresOpenAIToken reports whether baseURL targets a hosted OpenAI-compatible
+// endpoint that requires a bearer token.
+func RequiresOpenAIToken(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+
+	switch strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") {
+	case "api.deepseek.com", "api.meta.ai", "api.openai.com", "api.x.ai", "inference.hetzner.com":
+		return true
+	default:
+		return false
+	}
+}
 
 type OpenAIClient struct {
 	token      string
@@ -18,8 +34,9 @@ type OpenAIClient struct {
 }
 
 type openAIRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model           string        `json:"model"`
+	Messages        []chatMessage `json:"messages"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
 }
 
 // NewOpenAIClient creates a client targeting standard OpenAI or compatible REST endpoints.
@@ -38,7 +55,7 @@ func NewOpenAIClient(token, baseURL, model string) (*OpenAIClient, error) {
 		token:      token,
 		baseURL:    baseURL,
 		model:      model,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: newAIHTTPClient(defaultAITimeout),
 	}, nil
 }
 
@@ -48,9 +65,10 @@ func (c *OpenAIClient) BaseURL() string {
 }
 
 //nolint:funlen
-func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (*SummaryResult, error) {
+func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, thinking string) (*SummaryResult, error) {
 	reqBody := openAIRequest{
-		Model: c.model,
+		Model:           c.model,
+		ReasoningEffort: resolveOpenAIReasoningEffort(thinking),
 		Messages: []chatMessage{
 			{
 				Role:    roleUser,
@@ -64,7 +82,7 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 		return nil, err
 	}
 
-	url := c.baseURL + "/chat/completions"
+	endpoint := c.baseURL + "/chat/completions"
 
 	headers := map[string]string{
 		headerContentType: contentTypeJSON,
@@ -73,27 +91,15 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 		headers[headerAuthorization] = "Bearer " + c.token
 	}
 
-	resp, err := doPostWithRetry(ctx, c.httpClient, "openai", url, headers, rawJSON)
+	resp, err := doPostWithRetry(ctx, c.httpClient, "openai", endpoint, headers, rawJSON)
 	if err != nil {
 		return nil, fmt.Errorf("OpenAI API request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	defer drainResponseBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error,omitempty"`
-		}
-
-		var errMsg string
-
-		err = decodeJSONBody(resp.Body, maxAIErrorBytes, &errResp)
-		if err == nil && errResp.Error != nil && errResp.Error.Message != "" {
-			errMsg = sanitizeAIErrorText(errResp.Error.Message)
-		}
-
-		if errMsg != "" {
+		if errMsg := decodeAPIErrorMessage(resp.Body); errMsg != "" {
 			return nil, fmt.Errorf("OpenAI API returned status %s: %s", resp.Status, errMsg)
 		}
 
@@ -116,7 +122,11 @@ func (c *OpenAIClient) Summarize(ctx context.Context, prompt string, _ string) (
 	if len(chatResp.Choices) > 0 {
 		content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
 		if content != "" {
-			return &SummaryResult{Content: content, Usage: parseChatUsage(chatResp.Usage)}, nil
+			return &SummaryResult{
+				Content: content,
+				Model:   sanitizeAIErrorText(chatResp.Model),
+				Usage:   parseChatUsage(chatResp.Usage),
+			}, nil
 		}
 	}
 

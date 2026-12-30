@@ -1069,6 +1069,21 @@ func TestProcessMessageTextTables(t *testing.T) {
 			},
 		},
 		{
+			name: "table with colored reply and edited suffixes",
+			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
+			input: "| A | B |\n" +
+				"| - | - |\n" +
+				"| 1 | 2 | \x0314(re @user: hello)\x03 \x1d(edited)\x1d",
+			wantLines: []string{
+				"┌───┬───┐",
+				"│ \x02A\x02 │ \x02B\x02 │",
+				"├───┼───┤",
+				"│ 1 │ 2 │",
+				"└───┴───┘",
+				"\x0314(re @user: hello)\x03 \x1d(edited)\x1d",
+			},
+		},
+		{
 			name: "pipe-less table cell starting with (re is not stripped as reply suffix",
 			opts: ProcessMessageOpts{DisableEmoji: true, Unicode: true},
 			input: "Topic | Note\n" +

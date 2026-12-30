@@ -3,17 +3,19 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +62,7 @@ func main() {
 	flagConfig := flag.String("conf", "matterircd.toml", "config file")
 
 	// bools for showing version/enabling debug
-	flag.Bool("version", false, "show version")
+	flagVersion := flag.Bool("version", false, "show version")
 	flag.Bool("debug", false, "enable debug logging")
 
 	// bind related cfg
@@ -76,7 +78,7 @@ func main() {
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()
 
-	if flag.Lookup("version").Value.String() == "true" {
+	if *flagVersion {
 		fmt.Printf("%s %s %s %s\n", project, version, githash, buildFeatures())
 		return
 	}
@@ -97,19 +99,25 @@ func main() {
 	}
 
 	config.UserAgent = userAgent
+	setAIUserAgent(userAgent)
 
 	// Attempt to load values from the config file
 	var err error
 
 	cfg, err = config.Load(*flagConfig, pflag.CommandLine)
 	if err != nil {
-		log.Fatal(err)
+		logger.Fatal(err)
 	}
 
 	rc := cfg.Current()
+	if strings.TrimSpace(rc.Bind) == "" && strings.TrimSpace(rc.TLSBind) == "" {
+		cfg.Close()
+		logger.Fatal("no IRC listener configured (both Bind and TLSBind are empty)")
+	}
 
 	// Setup live-reloading subsystems
-	setupLogReloadHook(cfg)
+	stopLogReload := setupLogReloadHook(cfg)
+	defer stopLogReload()
 
 	stopProfiling := setupProfilingReloadHook(cfg)
 	defer stopProfiling()
@@ -120,37 +128,27 @@ func main() {
 	stopGops := setupGopsReloadHook(cfg)
 	defer stopGops()
 
-	setupSignalHandling(cfg)
+	stopSignals := setupSignalHandling(cfg)
+	defer stopSignals()
+
+	defer cfg.Close()
 
 	irckit.SetLogger(logger)
 
 	// We bind before starting goroutines so port conflicts are caught instantly.
-	var tlsSocket net.Listener
-	if rc.TLSBind != "" {
-		tlsSocket = tlsbind()
+	tlsSocket, closeTLSReloader, stdSocket := bindIRCListeners(rc)
+	if closeTLSReloader != nil {
+		defer closeTLSReloader()
 	}
 
-	// Backwards compatible: Bind standard socket synchronously (if configured)
-	var stdSocket net.Listener
-
-	if rc.Bind != "" {
-		var network string
-		if strings.ContainsRune(rc.Bind, os.PathSeparator) {
-			network = "unix"
-		} else {
-			network = "tcp"
-		}
-
-		var err error
-
-		stdSocket, err = net.Listen(network, rc.Bind)
-		if err != nil {
-			logger.Fatal(err)
-		}
+	openedDBs, protoDBs, boundFiles, err := openProtoDBs(rc, config.DefaultLastViewedSaveFile)
+	if err != nil {
+		closeListeners(tlsSocket, stdSocket)
+		logger.Fatal(err)
 	}
 
-	openedDBs, protoDBs, boundFiles := openProtoDBs(rc, config.DefaultLastViewedSaveFile)
-	setupDBReloadHook(cfg, boundFiles)
+	stopDBReload := setupDBReloadHook(cfg, boundFiles)
+	defer stopDBReload()
 
 	defer func() {
 		for _, db := range openedDBs {
@@ -163,26 +161,11 @@ func main() {
 	initAI(logger, cfg.Current().AI)
 
 	stopCh := make(chan struct{})
+	tracker := newConnTracker()
 
 	var acceptWg sync.WaitGroup
 
-	// Start serving connections asynchronously
-	if tlsSocket != nil {
-		logger.Infof("Listening on %s (TLS)", rc.TLSBind)
-
-		acceptWg.Go(func() {
-			start(tlsSocket, stopCh)
-		})
-	}
-
-	// Backwards compatible
-	if stdSocket != nil {
-		logger.Infof("Listening on %s", rc.Bind)
-
-		acceptWg.Go(func() {
-			start(stdSocket, stopCh)
-		})
-	}
+	startListeners(rc, tlsSocket, stdSocket, stopCh, tracker, &acceptWg)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -191,17 +174,81 @@ func main() {
 	signal.Stop(sigChan)
 	logger.Infof("received %s signal, shutting down...", sig)
 
-	close(stopCh)
+	stopSignals()
+	cfg.Close()
 
+	close(stopCh)
+	closeListeners(tlsSocket, stdSocket)
+
+	acceptWg.Wait()
+	drainActiveConnections(tracker, shutdownDrainTimeout)
+}
+
+func bindIRCListeners(rc *config.RuntimeConfig) (net.Listener, func(), net.Listener) {
+	var (
+		tlsSocket        net.Listener
+		closeTLSReloader func()
+	)
+
+	if strings.TrimSpace(rc.TLSBind) != "" {
+		tlsSocket, closeTLSReloader = tlsbind()
+	}
+
+	bind := strings.TrimSpace(rc.Bind)
+	if bind == "" {
+		return tlsSocket, closeTLSReloader, nil
+	}
+
+	// Backwards compatible: Bind standard socket synchronously (if configured)
+	network := "tcp"
+	if strings.ContainsRune(bind, os.PathSeparator) {
+		network = "unix"
+	}
+
+	stdSocket, err := net.Listen(network, bind)
+	if err != nil {
+		closeListeners(tlsSocket)
+
+		if closeTLSReloader != nil {
+			closeTLSReloader()
+		}
+
+		logger.Fatal(err)
+	}
+
+	return tlsSocket, closeTLSReloader, stdSocket
+}
+
+func startListeners(
+	rc *config.RuntimeConfig,
+	tlsSocket, stdSocket net.Listener,
+	stopCh <-chan struct{},
+	tracker *connTracker,
+	acceptWg *sync.WaitGroup,
+) {
 	if tlsSocket != nil {
-		_ = tlsSocket.Close()
+		logger.Infof("Listening on %s (TLS)", rc.TLSBind)
+
+		acceptWg.Go(func() {
+			start(tlsSocket, stopCh, tracker)
+		})
 	}
 
 	if stdSocket != nil {
-		_ = stdSocket.Close()
-	}
+		logger.Infof("Listening on %s", rc.Bind)
 
-	acceptWg.Wait()
+		acceptWg.Go(func() {
+			start(stdSocket, stopCh, tracker)
+		})
+	}
+}
+
+func closeListeners(listeners ...net.Listener) {
+	for _, ln := range listeners {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
 }
 
 var dbProtocols = []string{
@@ -209,22 +256,56 @@ var dbProtocols = []string{
 	"googlechat", "rocketchat", "signal", "whatsapp",
 }
 
-func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bolt.DB, map[string]*bolt.DB, map[string]string) {
+func cleanDBPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+
+	return filepath.Clean(trimmed)
+}
+
+func dbPathKey(path string) string {
+	cleaned := cleanDBPath(path)
+	if cleaned == "" {
+		return ""
+	}
+
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return cleaned
+	}
+
+	return abs
+}
+
+func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bolt.DB, map[string]*bolt.DB, map[string]string, error) {
 	protoFiles := resolveProtoDBFiles(rc, defaultFile)
 	openedDBs := make(map[string]*bolt.DB)
 	protoDBs := make(map[string]*bolt.DB, len(dbProtocols)+1)
 
-	for proto, filePath := range protoFiles {
-		db, ok := openedDBs[filePath]
-		if !ok {
+	for _, proto := range dbProtocols {
+		filePath, ok := protoFiles[proto]
+		if !ok || filePath == "" {
+			continue
+		}
+
+		key := dbPathKey(filePath)
+
+		db, exists := openedDBs[key]
+		if !exists {
 			var openErr error
 
 			db, openErr = bolt.Open(filePath, 0o600, &bolt.Options{Timeout: 1 * time.Second})
 			if openErr != nil {
-				logger.Fatalf("Database lock failed for %s (%s): %v", filePath, proto, openErr)
+				for _, opened := range openedDBs {
+					_ = opened.Close()
+				}
+
+				return nil, nil, nil, fmt.Errorf("failed to open database %s (%s): %w", filePath, proto, openErr)
 			}
 
-			openedDBs[filePath] = db
+			openedDBs[key] = db
 		}
 
 		protoDBs[proto] = db
@@ -238,7 +319,7 @@ func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bol
 		}
 
 		if path := boundFiles[proto]; path != "" {
-			protoDBs[proto] = openedDBs[path]
+			protoDBs[proto] = openedDBs[dbPathKey(path)]
 		} else {
 			protoDBs[proto] = nil
 		}
@@ -246,7 +327,7 @@ func openProtoDBs(rc *config.RuntimeConfig, defaultFile string) (map[string]*bol
 
 	protoDBs["default"] = defaultProtoDB(protoDBs)
 
-	return openedDBs, protoDBs, boundFiles
+	return openedDBs, protoDBs, boundFiles, nil
 }
 
 func defaultProtoDB(protoDBs map[string]*bolt.DB) *bolt.DB {
@@ -267,7 +348,7 @@ func resolveProtoDBFiles(rc *config.RuntimeConfig, defaultFile string) map[strin
 			continue
 		}
 
-		files[proto] = rc.EffectiveLastViewedSaveFile(proto, defaultFile)
+		files[proto] = cleanDBPath(rc.EffectiveLastViewedSaveFile(proto, defaultFile))
 	}
 
 	return files
@@ -282,9 +363,10 @@ func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]s
 	openedPaths := make(map[string]struct{}, len(openedFiles))
 	bound := make(map[string]string, len(dbProtocols))
 
-	for proto, path := range openedFiles {
+	for proto, rawPath := range openedFiles {
+		path := cleanDBPath(rawPath)
 		if path != "" {
-			openedPaths[path] = struct{}{}
+			openedPaths[dbPathKey(path)] = struct{}{}
 			bound[proto] = path
 		}
 	}
@@ -294,8 +376,8 @@ func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]s
 			continue
 		}
 
-		target := rc.EffectiveLastViewedSaveFile(proto, defaultFile)
-		if _, alreadyOpen := openedPaths[target]; alreadyOpen {
+		target := cleanDBPath(rc.EffectiveLastViewedSaveFile(proto, defaultFile))
+		if _, alreadyOpen := openedPaths[dbPathKey(target)]; alreadyOpen {
 			bound[proto] = target
 		}
 	}
@@ -303,24 +385,27 @@ func resolveBoundProtoDBPaths(rc *config.RuntimeConfig, openedFiles map[string]s
 	return bound
 }
 
-func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
+func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) func() {
 	type dbWatcher struct {
 		name        string
 		startupPath string
+		startupKey  string
 		lastWarned  atomic.Value
 	}
 
 	watchers := make([]*dbWatcher, 0, len(dbProtocols))
 	for _, proto := range dbProtocols {
+		startupPath := cleanDBPath(openedFiles[proto])
 		w := &dbWatcher{
 			name:        proto,
-			startupPath: openedFiles[proto],
+			startupPath: startupPath,
+			startupKey:  dbPathKey(startupPath),
 		}
 		w.lastWarned.Store("")
 		watchers = append(watchers, w)
 	}
 
-	cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
+	return cfg.RegisterReloadHook(func(newRC *config.RuntimeConfig) {
 		for _, w := range watchers {
 			if newRC.BridgeDisabled(w.name) {
 				w.lastWarned.Store("")
@@ -328,14 +413,16 @@ func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
 				continue
 			}
 
-			next := newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile)
-			if next == w.startupPath {
+			next := cleanDBPath(newRC.EffectiveLastViewedSaveFile(w.name, config.DefaultLastViewedSaveFile))
+			nextKey := dbPathKey(next)
+
+			if nextKey == w.startupKey {
 				w.lastWarned.Store("")
 
 				continue
 			}
 
-			if prev, _ := w.lastWarned.Swap(next).(string); prev == next {
+			if prev, _ := w.lastWarned.Swap(nextKey).(string); prev == nextKey {
 				continue
 			}
 
@@ -348,26 +435,50 @@ func setupDBReloadHook(cfg *config.Config, openedFiles map[string]string) {
 	})
 }
 
-func setupLogReloadHook(cfg *config.Config) {
+func setupLogReloadHook(cfg *config.Config) func() {
+	var (
+		mu          sync.Mutex
+		initialized bool
+		lastLevel   logrus.Level
+	)
+
 	setLogLevels := func(rc *config.RuntimeConfig) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		level := logrus.InfoLevel
+		ircLevel := "info"
+		announce := ""
+
 		switch {
 		case rc.Trace:
-			logger.Info("enabling trace")
-			config.SetLogLevel(logrus.TraceLevel)
-			irckit.SetLogLevel("trace")
+			level = logrus.TraceLevel
+			ircLevel = "trace"
+			announce = "enabling trace"
 		case rc.Debug:
-			logger.Info("enabling debug")
-			config.SetLogLevel(logrus.DebugLevel)
-			irckit.SetLogLevel("debug")
-		default:
-			// Fallback to Info when Debug/Trace are toggled off live
-			config.SetLogLevel(logrus.InfoLevel)
-			irckit.SetLogLevel("info")
+			level = logrus.DebugLevel
+			ircLevel = "debug"
+			announce = "enabling debug"
 		}
+
+		if initialized && lastLevel == level {
+			return
+		}
+
+		initialized = true
+		lastLevel = level
+
+		if announce != "" {
+			logger.Info(announce)
+		}
+
+		config.SetLogLevel(level)
+		irckit.SetLogLevel(ircLevel)
 	}
 
 	setLogLevels(cfg.Current())
-	cfg.RegisterReloadHook(setLogLevels)
+
+	return cfg.RegisterReloadHook(setLogLevels)
 }
 
 const (
@@ -376,107 +487,277 @@ const (
 	// capturing real stalls and lock contention.
 	blockProfileRateNs   = int(time.Millisecond)
 	mutexProfileFraction = 100
+
+	profilingReadHeaderTimeout = 3 * time.Second
+	profilingIdleTimeout       = 60 * time.Second
+	profilingShutdownTimeout   = 5 * time.Second
+	profilingMaxHeaderBytes    = 16 << 10
+	shutdownDrainTimeout       = 10 * time.Second
 )
 
+var minProfilingSummaryInterval = 10 * time.Second
+
 func shutdownProfilingServer(srv *http.Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), profilingShutdownTimeout)
 	defer cancel()
 
 	err := srv.Shutdown(ctx)
 	if err != nil {
 		logger.WithError(err).Error("profiling: Failed to gracefully shutdown server")
+
+		_ = srv.Close()
 	}
 }
 
-func startProfilingServer(bindAddr string) *http.Server {
+func handleProfilingStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+
+		return
+	}
+
+	snap := irckit.CollectProfilingSnapshot()
+
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		http.Error(w, "failed to encode profiling stats", http.StatusInternalServerError)
+
+		return
+	}
+
+	data = append(data, '\n')
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	_, _ = w.Write(data)
+}
+
+func newProfilingHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/stats", handleProfilingStats)
+	mux.Handle("/", http.DefaultServeMux)
+
+	return mux
+}
+
+func startProfilingSummaryLoop(interval time.Duration) (chan struct{}, chan struct{}) {
+	if interval <= 0 {
+		interval = minProfilingSummaryInterval
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		prev := irckit.CollectProfilingSnapshot()
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				cur := irckit.CollectProfilingSnapshot()
+				logger.Info(irckit.FormatProfilingSummary(prev, cur))
+				prev = cur
+			}
+		}
+	}()
+
+	return stop, done
+}
+
+type profilingController struct {
+	mu              sync.Mutex
+	stopped         bool
+	server          *http.Server
+	ln              net.Listener
+	serveDone       chan struct{}
+	bindAddr        string
+	actualAddr      string
+	summaryStop     chan struct{}
+	summaryDone     chan struct{}
+	summaryInterval time.Duration
+}
+
+func (p *profilingController) startServerLocked(bindAddr string) {
 	ln, err := net.Listen("tcp", bindAddr)
 	if err != nil {
 		logger.WithError(err).Errorf("profiling: Failed to bind HTTP server on %s", bindAddr)
 
-		return nil
+		return
 	}
 
-	logger.Infof("enabling profiling: starting HTTP server: %s", bindAddr)
+	actualAddr := ln.Addr().String()
+	logger.Infof("enabling profiling: starting HTTP server: %s", actualAddr)
 	runtime.SetBlockProfileRate(blockProfileRateNs)
 	runtime.SetMutexProfileFraction(mutexProfileFraction)
 
-	h := http.DefaultServeMux
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Del("Content-Encoding")
-		h.ServeHTTP(w, r)
-	})
-
 	srv := &http.Server{
-		Addr:              bindAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 3 * time.Second,
+		Addr:              actualAddr,
+		Handler:           newProfilingHandler(),
+		ReadHeaderTimeout: profilingReadHeaderTimeout,
+		IdleTimeout:       profilingIdleTimeout,
+		MaxHeaderBytes:    profilingMaxHeaderBytes,
 	}
 
-	go func(srv *http.Server, ln net.Listener) {
-		err := srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.WithError(err).Error("profiling: HTTP server exited unexpectedly")
-		}
-	}(srv, ln)
+	serveDone := make(chan struct{})
 
-	return srv
+	p.server = srv
+	p.ln = ln
+	p.serveDone = serveDone
+	p.bindAddr = bindAddr
+	p.actualAddr = actualAddr
+
+	go func(s *http.Server, l net.Listener, done chan struct{}) {
+		serveErr := s.Serve(l)
+
+		close(done)
+
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			p.handleUnexpectedServeExit(s, serveErr)
+		}
+	}(srv, ln, serveDone)
+}
+
+func (p *profilingController) handleUnexpectedServeExit(s *http.Server, serveErr error) {
+	logger.WithError(serveErr).Error("profiling: HTTP server exited unexpectedly")
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.server != s {
+		return
+	}
+
+	runtime.SetBlockProfileRate(0)
+	runtime.SetMutexProfileFraction(0)
+
+	ln := p.ln
+	p.server = nil
+	p.ln = nil
+	p.serveDone = nil
+	p.bindAddr = ""
+	p.actualAddr = ""
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+
+	_ = s.Close()
+}
+
+func (p *profilingController) stopSummaryLocked() {
+	if p.summaryStop == nil {
+		return
+	}
+
+	close(p.summaryStop)
+	<-p.summaryDone
+
+	p.summaryStop = nil
+	p.summaryDone = nil
+	p.summaryInterval = 0
+}
+
+func (p *profilingController) stopServerLocked() {
+	if p.server != nil {
+		logger.Infof("disabling profiling: shutting down HTTP server: %s", p.actualAddr)
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(0)
+		shutdownProfilingServer(p.server)
+
+		p.server = nil
+	}
+
+	if p.ln != nil {
+		_ = p.ln.Close()
+		p.ln = nil
+	}
+
+	if p.serveDone != nil {
+		<-p.serveDone
+		p.serveDone = nil
+	}
+
+	p.bindAddr = ""
+	p.actualAddr = ""
+}
+
+func (p *profilingController) apply(rc *config.RuntimeConfig) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stopped {
+		return
+	}
+
+	// Get the bind address, fallback to localhost if empty
+	bindAddr := strings.TrimSpace(rc.ProfilingBind)
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1:6060"
+	}
+
+	if !rc.Profiling {
+		p.stopSummaryLocked()
+		p.stopServerLocked()
+
+		return
+	}
+
+	if p.server != nil && p.bindAddr != bindAddr {
+		logger.Infof("profiling bind address changed, restarting server...")
+		p.stopServerLocked()
+	}
+
+	if p.server == nil {
+		p.startServerLocked(bindAddr)
+	}
+
+	interval := rc.ProfilingSummaryInterval
+	if interval > 0 && interval < minProfilingSummaryInterval {
+		logger.Warnf("profiling: ProfilingSummaryInterval %s is too small, clamping to %s", interval, minProfilingSummaryInterval)
+		interval = minProfilingSummaryInterval
+	}
+
+	if interval <= 0 {
+		p.stopSummaryLocked()
+	} else if p.summaryStop == nil || p.summaryInterval != interval {
+		p.stopSummaryLocked()
+		logger.Infof("profiling: periodic summary enabled (interval %s)", interval)
+		p.summaryStop, p.summaryDone = startProfilingSummaryLoop(interval)
+		p.summaryInterval = interval
+	}
+}
+
+func (p *profilingController) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.stopped = true
+	p.stopSummaryLocked()
+	p.stopServerLocked()
 }
 
 func setupProfilingReloadHook(cfg *config.Config) func() {
-	var (
-		profServer *http.Server
-		profMu     sync.Mutex
-	)
-
-	stopServerLocked := func() {
-		if profServer == nil {
-			return
-		}
-
-		logger.Infof("disabling profiling: shutting down HTTP server: %s", profServer.Addr)
-		runtime.SetBlockProfileRate(0)
-		runtime.SetMutexProfileFraction(0)
-		shutdownProfilingServer(profServer)
-
-		profServer = nil
-	}
-
-	setProfiling := func(rc *config.RuntimeConfig) {
-		profMu.Lock()
-		defer profMu.Unlock()
-
-		// Get the bind address, fallback to localhost if empty
-		bindAddr := rc.ProfilingBind
-		if bindAddr == "" {
-			bindAddr = "127.0.0.1:6060"
-		}
-
-		if !rc.Profiling {
-			stopServerLocked()
-
-			return
-		}
-
-		if profServer != nil && profServer.Addr != bindAddr {
-			logger.Infof("profiling bind address changed, restarting server...")
-			stopServerLocked()
-		}
-
-		if profServer == nil {
-			profServer = startProfilingServer(bindAddr)
-		}
-	}
-
-	setProfiling(cfg.Current())
-	unregister := cfg.RegisterReloadHook(setProfiling)
+	ctrl := &profilingController{}
+	ctrl.apply(cfg.Current())
+	unregister := cfg.RegisterReloadHook(ctrl.apply)
 
 	return func() {
 		unregister()
-
-		profMu.Lock()
-		defer profMu.Unlock()
-
-		stopServerLocked()
+		ctrl.stop()
 	}
 }
 
@@ -493,7 +774,19 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 		return kpr.GetCertificateFunc(), kpr.Close, nil
 	}
 
+	var (
+		mu      sync.Mutex
+		stopped bool
+	)
+
 	apply := func(rc *config.RuntimeConfig) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if stopped {
+			return
+		}
+
 		fallback := media.TLSFallback{
 			Dir:        rc.TLSDir,
 			Cert:       rc.TLSCert,
@@ -509,6 +802,16 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 
 	return func() {
 		unregister()
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if stopped {
+			return
+		}
+
+		stopped = true
+
 		bridge.SetDefaultMediaRegistrar(nil)
 		mgr.Stop()
 	}
@@ -517,12 +820,17 @@ func setupMediaReloadHook(cfg *config.Config) func() {
 func setupGopsReloadHook(cfg *config.Config) func() {
 	var (
 		gopsRunning bool
+		gopsStopped bool
 		gopsMu      sync.Mutex
 	)
 
 	setGops := func(rc *config.RuntimeConfig) {
 		gopsMu.Lock()
 		defer gopsMu.Unlock()
+
+		if gopsStopped {
+			return
+		}
 
 		if rc.Gops { //nolint:nestif
 			if !gopsRunning {
@@ -552,6 +860,8 @@ func setupGopsReloadHook(cfg *config.Config) func() {
 		gopsMu.Lock()
 		defer gopsMu.Unlock()
 
+		gopsStopped = true
+
 		if gopsRunning {
 			agent.Close()
 
@@ -560,34 +870,71 @@ func setupGopsReloadHook(cfg *config.Config) func() {
 	}
 }
 
-func setupSignalHandling(cfg *config.Config) {
+func setupSignalHandling(cfg *config.Config) func() {
 	sighupChan := make(chan os.Signal, 1)
 	signal.Notify(sighupChan, syscall.SIGHUP)
 
-	go func() {
-		for range sighupChan {
-			logger.Info("received SIGHUP signal, triggering config reload...")
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 
-			err := cfg.Reload()
-			if err != nil {
-				logger.WithError(err).Error("SIGHUP config reload failed")
+	go func() {
+		defer close(doneCh)
+
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-sighupChan:
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+
+				logger.Info("received SIGHUP signal, triggering config reload...")
+
+				err := cfg.Reload()
+				if err != nil {
+					logger.WithError(err).Error("SIGHUP config reload failed")
+				}
 			}
 		}
 	}()
+
+	var stopOnce sync.Once
+
+	return func() {
+		stopOnce.Do(func() {
+			signal.Stop(sighupChan)
+			close(stopCh)
+			<-doneCh
+		})
+	}
 }
 
-func tlsbind() net.Listener {
+func resolveTLSPaths(rc *config.RuntimeConfig) (string, string) {
+	tlsDir := strings.TrimSpace(rc.TLSDir)
+	if tlsDir == "" {
+		tlsDir = "."
+	}
+
+	certPath := filepath.Join(tlsDir, "cert.pem")
+	keyPath := filepath.Join(tlsDir, "key.pem")
+
+	if cert := strings.TrimSpace(rc.TLSCert); cert != "" {
+		certPath = cert
+	}
+
+	if key := strings.TrimSpace(rc.TLSKey); key != "" {
+		keyPath = key
+	}
+
+	return certPath, keyPath
+}
+
+func tlsbind() (net.Listener, func()) {
 	rc := cfg.Current()
-	certPath := rc.TLSDir + "/cert.pem"
-	keyPath := rc.TLSDir + "/key.pem"
-
-	if rc.TLSCert != "" {
-		certPath = rc.TLSCert
-	}
-
-	if rc.TLSKey != "" {
-		keyPath = rc.TLSKey
-	}
+	certPath, keyPath := resolveTLSPaths(rc)
 
 	kpr, err := NewKeypairReloader(certPath, keyPath)
 	if err != nil {
@@ -595,18 +942,194 @@ func tlsbind() net.Listener {
 	}
 
 	tlsConfig := tls.Config{
+		MinVersion:     tls.VersionTLS12,
 		GetCertificate: kpr.GetCertificateFunc(),
 	}
 
-	listenerTLS, err := tls.Listen("tcp", rc.TLSBind, &tlsConfig)
+	listenerTLS, err := tls.Listen("tcp", strings.TrimSpace(rc.TLSBind), &tlsConfig)
 	if err != nil {
+		kpr.Close()
 		logger.Fatal(err)
 	}
 
-	return listenerTLS
+	return listenerTLS, kpr.Close
 }
 
-func start(socket net.Listener, stopCh <-chan struct{}) {
+type trackedConn struct {
+	net.Conn
+
+	once    sync.Once
+	onClose func()
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+
+	c.once.Do(c.onClose)
+
+	return err
+}
+
+type connTracker struct {
+	mu       sync.Mutex
+	closed   bool
+	conns    map[*trackedConn]struct{}
+	inFlight int
+	zeroCh   chan struct{}
+}
+
+func newConnTracker() *connTracker {
+	return &connTracker{
+		conns: make(map[*trackedConn]struct{}),
+	}
+}
+
+func (t *connTracker) startConn(conn net.Conn, handle func(net.Conn)) bool {
+	if t == nil {
+		go handle(conn)
+
+		return true
+	}
+
+	var tc *trackedConn
+
+	tc = &trackedConn{
+		Conn: conn,
+		onClose: func() {
+			t.mu.Lock()
+			delete(t.conns, tc)
+			t.mu.Unlock()
+		},
+	}
+
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+
+		_ = conn.Close()
+
+		return false
+	}
+
+	t.conns[tc] = struct{}{}
+	if t.inFlight == 0 {
+		t.zeroCh = make(chan struct{})
+	}
+
+	t.inFlight++
+	t.mu.Unlock()
+
+	go func() {
+		defer t.doneHandshake()
+
+		handle(tc)
+	}()
+
+	return true
+}
+
+func (t *connTracker) doneHandshake() {
+	t.mu.Lock()
+	t.inFlight--
+
+	if t.inFlight == 0 && t.zeroCh != nil {
+		close(t.zeroCh)
+		t.zeroCh = nil
+	}
+
+	t.mu.Unlock()
+}
+
+func (t *connTracker) closeAll() {
+	if t == nil {
+		return
+	}
+
+	t.mu.Lock()
+	t.closed = true
+	toClose := make([]*trackedConn, 0, len(t.conns))
+
+	for tc := range t.conns {
+		toClose = append(toClose, tc)
+	}
+
+	clear(t.conns)
+	t.mu.Unlock()
+
+	for _, tc := range toClose {
+		_ = tc.Close()
+	}
+}
+
+func (t *connTracker) waitHandshakes(ctx context.Context) error {
+	if t == nil {
+		return nil
+	}
+
+	for {
+		t.mu.Lock()
+		if t.inFlight == 0 {
+			t.mu.Unlock()
+
+			return nil
+		}
+
+		ch := t.zeroCh
+		t.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func drainActiveConnections(tracker *connTracker, timeout time.Duration) {
+	if tracker != nil {
+		tracker.closeAll()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if tracker != nil {
+		err := tracker.waitHandshakes(ctx)
+		if err != nil {
+			logger.WithError(err).Warn("timed out waiting for in-flight IRC handshakes to finish during shutdown")
+
+			return
+		}
+	}
+
+	err := irckit.WaitActiveSessions(ctx)
+	if err != nil {
+		logger.WithError(err).Warn("timed out waiting for active IRC sessions to drain during shutdown")
+	}
+}
+
+func nextAcceptBackoff(prev time.Duration) time.Duration {
+	if prev == 0 {
+		return 5 * time.Millisecond
+	}
+
+	return min(prev*2, time.Second)
+}
+
+func serveIRCConn(c net.Conn, fullVersion, features string) {
+	newsrv := irckit.ServerConfig{Name: project, Version: fullVersion, Features: features}.Server()
+
+	logger.Infof("New connection: %s", c.RemoteAddr())
+
+	user := irckit.NewUserBridge(c, newsrv, cfg, LastViewedSaveDBs)
+
+	err := newsrv.Connect(user)
+	if err != nil {
+		logger.Errorf("Failed to join: %v", err)
+	}
+}
+
+func start(socket net.Listener, stopCh <-chan struct{}, tracker *connTracker) {
 	fullVersion := version
 	if githash != "" {
 		fullVersion = version + " (" + githash + ")"
@@ -630,12 +1153,7 @@ func start(socket net.Listener, stopCh <-chan struct{}) {
 			default:
 			}
 
-			if backoff == 0 {
-				backoff = 5 * time.Millisecond
-			} else {
-				backoff = min(backoff*2, time.Second)
-			}
-
+			backoff = nextAcceptBackoff(backoff)
 			logger.Errorf("Failed to accept connection: %v; retrying in %s", err, backoff)
 
 			timer := time.NewTimer(backoff)
@@ -653,19 +1171,9 @@ func start(socket net.Listener, stopCh <-chan struct{}) {
 
 		backoff = 0
 
-		go func(conn net.Conn) {
-			newsrv := irckit.ServerConfig{Name: project, Version: fullVersion, Features: features}.Server()
-
-			logger.Infof("New connection: %s", conn.RemoteAddr())
-
-			user := irckit.NewUserBridge(conn, newsrv, cfg, LastViewedSaveDBs)
-
-			err := newsrv.Connect(user)
-			if err != nil {
-				logger.Errorf("Failed to join: %v", err)
-				return
-			}
-		}(conn)
+		tracker.startConn(conn, func(c net.Conn) {
+			serveIRCConn(c, fullVersion, features)
+		})
 	}
 }
 

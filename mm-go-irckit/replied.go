@@ -3,6 +3,7 @@ package irckit
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -26,10 +27,6 @@ const (
 	eventChannelPurpose           = "channel_purpose"
 	eventDMTopic                  = "dm_topic"
 )
-
-func (u *User) repliedThreadCacheSize() int {
-	return u.repliedThreadCacheSizeFor(u.currentBridge())
-}
 
 func (u *User) repliedThreadCacheSizeFor(br bridge.Bridger) int {
 	if u.hasSharedCfgFor(br) && u.sharedCfgFor(br).RepliedThreadsCacheSize > 0 {
@@ -86,6 +83,8 @@ func (u *User) addRepliedThread(channelID, threadID string) {
 		return
 	}
 
+	br := u.currentBridge()
+
 	u.repliedMu.Lock()
 	defer u.repliedMu.Unlock()
 
@@ -102,11 +101,15 @@ func (u *User) addRepliedThread(channelID, threadID string) {
 		ids = slices.Delete(ids, idx, idx+1)
 	}
 
-	maxSize := u.repliedThreadCacheSize()
+	maxSize := u.repliedThreadCacheSizeFor(br)
 
 	ids = append(ids, threadID)
 	if len(ids) > maxSize {
 		ids = slices.Clone(ids[len(ids)-maxSize:])
+	}
+
+	if br != nil {
+		u.repliedBridge = br
 	}
 
 	u.repliedThreads[channelID] = ids
@@ -165,7 +168,7 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 		return
 	}
 
-	if event.Sender == nil || event.Sender.Me || event.Sender.Nick == systemUser {
+	if event.Sender == nil || event.Sender.Me || isSystemSender(event.Sender) {
 		return
 	}
 
@@ -192,6 +195,9 @@ func (u *User) applyRepliedHighlight(event *bridge.ChannelMessageEvent) {
 }
 
 func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
+
 	db := u.getDB(protocol)
 	if db == nil {
 		return
@@ -233,17 +239,22 @@ func (u *User) loadRepliedThreadsFor(br bridge.Bridger, protocol string) {
 	}
 
 	u.repliedMu.Lock()
+	u.repliedBridge = br
 	u.repliedThreads = loaded
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
 }
 
 func (u *User) flushRepliedThreads() {
-	u.repliedMu.Lock()
+	u.flushRepliedThreadsFor(u.currentBridge())
+}
 
-	if !u.repliedDirty {
-		u.repliedMu.Unlock()
-		return
+func (u *User) takeDirtyRepliedThreadsFor(br bridge.Bridger) (map[string][]string, bool) {
+	u.repliedMu.Lock()
+	defer u.repliedMu.Unlock()
+
+	if !u.repliedDirty || (u.repliedBridge != nil && u.repliedBridge != br) {
+		return nil, false
 	}
 
 	snap := make(map[string][]string, len(u.repliedThreads))
@@ -254,9 +265,22 @@ func (u *User) flushRepliedThreads() {
 	}
 
 	u.repliedDirty = false
-	u.repliedMu.Unlock()
 
-	br := u.currentBridge()
+	return snap, true
+}
+
+func (u *User) restoreDirtyRepliedThreadsFor(br bridge.Bridger) {
+	u.repliedMu.Lock()
+	if u.repliedBridge == nil || u.repliedBridge == br {
+		u.repliedDirty = true
+	}
+	u.repliedMu.Unlock()
+}
+
+func (u *User) flushRepliedThreadsFor(br bridge.Bridger) {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
+
 	if br == nil {
 		return
 	}
@@ -271,11 +295,18 @@ func (u *User) flushRepliedThreads() {
 		return
 	}
 
+	snap, dirty := u.takeDirtyRepliedThreadsFor(br)
+	if !dirty {
+		return
+	}
+
 	bucket := u.dbBucketNameFor(proto)
 
 	data, err := json.Marshal(snap)
 	if err != nil {
 		logger.Debugf("replied threads marshal failed: %v", err)
+		u.restoreDirtyRepliedThreadsFor(br)
+
 		return
 	}
 
@@ -287,25 +318,28 @@ func (u *User) flushRepliedThreads() {
 
 		return b.Put(repliedThreadsKey(proto), data)
 	})
+	recordBoltRepliedThreadsFlush(err)
+
 	if err != nil {
 		logger.Debugf("replied threads flush failed: %v", err)
-
-		u.repliedMu.Lock()
-		u.repliedDirty = true
-		u.repliedMu.Unlock()
+		u.restoreDirtyRepliedThreadsFor(br)
 	}
 }
 
 func (u *User) clearRepliedThreadsCache() {
+	u.repliedFlushMu.Lock()
+	defer u.repliedFlushMu.Unlock()
+
 	u.repliedMu.Lock()
+	u.repliedBridge = nil
 	clear(u.repliedThreads)
 	u.repliedDirty = false
 	u.repliedMu.Unlock()
 }
 
-func (u *User) repliedChannelLabel(channelID string) string {
-	if br := u.currentBridge(); br != nil {
-		ch, err := br.GetChannel(u.ctx, channelID)
+func (u *User) repliedChannelLabelFor(ctx context.Context, br bridge.Bridger, channelID string) string {
+	if br != nil {
+		ch, err := br.GetChannel(ctx, channelID)
 		if err == nil && ch != nil && ch.Name != "" {
 			return "#" + ch.Name
 		}
@@ -356,6 +390,9 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 		return
 	}
 
+	br := u.currentBridge()
+	ctx := u.sessionContext()
+
 	type entry struct {
 		label string
 		ids   []string
@@ -363,7 +400,12 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 
 	entries := make([]entry, 0, len(snap))
 	for chID, ids := range snap {
-		entries = append(entries, entry{label: u.repliedChannelLabel(chID), ids: ids})
+		label := u.repliedChannelLabelFor(ctx, br, chID)
+		if br != nil && u.isSessionStale(br, ctx) {
+			return
+		}
+
+		entries = append(entries, entry{label: label, ids: ids})
 	}
 
 	slices.SortFunc(entries, func(a, b entry) int {
@@ -371,7 +413,7 @@ func (u *User) repliedList(toUser *User, filterChannelID string) {
 	})
 
 	colorMode := ""
-	if br := u.currentBridge(); br != nil {
+	if br != nil {
 		colorMode = br.BridgeConfig().ThreadContextColor
 	}
 
@@ -416,13 +458,61 @@ func (u *User) emitRepliedChannelLines(toUser *User, label string, ids []string,
 	}
 }
 
+func (u *User) resolveRepliedChannelArg(toUser *User, channelArg string) (string, bool) {
+	if ch, ok := u.Srv.HasChannel(channelArg); ok {
+		return ch.ID(), true
+	}
+
+	if lower := strings.ToLower(channelArg); lower != channelArg {
+		if ch, ok := u.Srv.HasChannel(lower); ok {
+			return ch.ID(), true
+		}
+	}
+
+	for _, ch := range u.Channels() {
+		if strings.EqualFold(ch.String(), channelArg) {
+			return ch.ID(), true
+		}
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return "", false
+	}
+
+	ctx := u.sessionContext()
+
+	var teamID string
+	if me := br.GetMe(); me != nil {
+		teamID = me.TeamID
+	}
+
+	channelID := br.GetChannelID(ctx, channelArg, teamID)
+	if u.isSessionStale(br, ctx) {
+		return "", false
+	}
+
+	if channelID == "" {
+		u.MsgUser(toUser, channelArg+" not found")
+		return "", false
+	}
+
+	return channelID, true
+}
+
 func (u *User) repliedClear(toUser *User, args []string) {
 	if len(args) == 0 || (len(args) == 1 && args[0] == "*") {
+		br := u.currentBridge()
+
 		u.repliedMu.Lock()
 
 		total := 0
 		for _, ids := range u.repliedThreads {
 			total += len(ids)
+		}
+
+		if br != nil {
+			u.repliedBridge = br
 		}
 
 		clear(u.repliedThreads)
@@ -440,19 +530,10 @@ func (u *User) repliedClear(toUser *User, args []string) {
 	)
 
 	if strings.HasPrefix(args[0], "#") {
-		br := u.currentBridge()
-		if br == nil {
-			return
-		}
+		var ok bool
 
-		var teamID string
-		if me := br.GetMe(); me != nil {
-			teamID = me.TeamID
-		}
-
-		targetChID = br.GetChannelID(u.ctx, args[0], teamID)
-		if targetChID == "" {
-			u.MsgUser(toUser, args[0]+" not found")
+		targetChID, ok = u.resolveRepliedChannelArg(toUser, args[0])
+		if !ok {
 			return
 		}
 
@@ -503,12 +584,18 @@ func (u *User) resolveRepliedTargets(targetChID string, rawIDs []string) (map[st
 }
 
 func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, error) {
+	br := u.currentBridge()
+
 	if targetChID != "" && len(rawIDs) == 0 {
 		u.repliedMu.Lock()
 		defer u.repliedMu.Unlock()
 
 		n := len(u.repliedThreads[targetChID])
 		if n > 0 {
+			if br != nil {
+				u.repliedBridge = br
+			}
+
 			delete(u.repliedThreads, targetChID)
 			u.repliedDirty = true
 		}
@@ -549,6 +636,10 @@ func (u *User) removeRepliedThreads(targetChID string, rawIDs []string) (int, er
 	}
 
 	if removed > 0 {
+		if br != nil {
+			u.repliedBridge = br
+		}
+
 		u.repliedDirty = true
 	}
 
@@ -574,19 +665,8 @@ func repliedCmd(u *User, toUser *User, args []string, _ string) {
 	}
 
 	if len(args) == 1 && strings.HasPrefix(args[0], "#") {
-		br := u.currentBridge()
-		if br == nil {
-			return
-		}
-
-		var teamID string
-		if me := br.GetMe(); me != nil {
-			teamID = me.TeamID
-		}
-
-		channelID := br.GetChannelID(u.ctx, args[0], teamID)
-		if channelID == "" {
-			u.MsgUser(toUser, args[0]+" not found")
+		channelID, ok := u.resolveRepliedChannelArg(toUser, args[0])
+		if !ok {
 			return
 		}
 

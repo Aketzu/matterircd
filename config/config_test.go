@@ -57,6 +57,8 @@ IncludeConfig = "whatsapp-local.toml"
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	rc := cfg.Current()
 	assert.True(t, rc.AI.Enabled)
 	assert.Equal(t, "copilot", rc.AI.Provider)
@@ -98,6 +100,8 @@ func TestIncludeConfigTopLevelAndMissingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	assert.Equal(t, "masto-secret", cfg.Current().Mastodon.AccessToken)
 
 	// Missing include file should return an error.
@@ -130,6 +134,8 @@ func TestExpandHomePath(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	rc := cfg.Current()
 	assert.Equal(t, "tilde-secret", rc.AI.Token)
 	assert.Equal(t, filepath.Join(home, ".local", "matterircd", "sa.json"), rc.AI.ServiceAccountFile)
@@ -149,6 +155,8 @@ func TestWatchReloadPreservesIncludeConfigUnderConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	assert.Equal(t, "keep-me", cfg.Current().AI.Token)
 
@@ -183,6 +191,8 @@ func TestConfigReloadHookOrderingMonotonic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	var (
 		mu       sync.Mutex
@@ -294,6 +304,8 @@ func loadTestTOML(t *testing.T, content string) (*Config, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(cfg.Close)
 
 	return cfg, cfgPath
 }
@@ -582,6 +594,8 @@ func TestBridgeAndCommonIncludeConfigAndEnvVars(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(cfg.Close)
+
 	rc := cfg.Current()
 	assert.True(t, rc.Mattermost.Formatter.Unicode)
 	assert.False(t, rc.Matrix.Formatter.Unicode)
@@ -796,4 +810,49 @@ Match = "noise"
 `)
 
 	assert.Contains(t, logBuf.String(), "top-level MessageFilter is ignored")
+}
+
+func TestProfilingSummaryIntervalConfig(t *testing.T) {
+	// Default when omitted is 30m.
+	cfg, cfgPath := loadTestTOML(t, "profiling = true\n")
+	assert.Equal(t, 30*time.Minute, cfg.Current().ProfilingSummaryInterval)
+
+	// Custom interval reloads cleanly.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"15m\"\n")
+
+	err := cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, 15*time.Minute, cfg.Current().ProfilingSummaryInterval)
+
+	// Explicit "0" disables periodic summary logging.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"0\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+
+	// Integer 0 and "0s" also disable periodic summary logging.
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = 0\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
+
+	writeTestFile(t, cfgPath, "profiling = true\nProfilingSummaryInterval = \"0s\"\n")
+
+	err = cfg.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assert.Equal(t, time.Duration(0), cfg.Current().ProfilingSummaryInterval)
 }

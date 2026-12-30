@@ -974,3 +974,358 @@ func TestGetUserInfoFreshCanceledAndRoomHasCachedMember(t *testing.T) {
 		t.Fatal("unexpected RoomHasCachedMember result")
 	}
 }
+
+func TestAuthenticatePrimesFreshSelfStatusCache(t *testing.T) {
+	var meCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/me" {
+			meCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				testFieldID:      "uMe",
+				"username":       "me",
+				"name":           "Me User",
+				"status":         StatusOnline,
+				"statusText":     "Ready",
+				testFieldSuccess: true,
+			})
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.cred.Token = "uMe:tok123"
+
+	err := c.authenticate(t.Context())
+	if err != nil {
+		t.Fatalf("authenticate failed: %v", err)
+	}
+
+	me, err := c.GetUserInfoFresh(t.Context(), "uMe")
+	if err != nil {
+		t.Fatalf("GetUserInfoFresh(self) failed: %v", err)
+	}
+
+	if me == nil || me.Status != StatusOnline || me.StatusText != "Ready" {
+		t.Fatalf("unexpected self user: %+v", me)
+	}
+
+	if got := meCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 /api/v1/me call across login + immediate GetUserInfoFresh, got %d", got)
+	}
+}
+
+func TestAuthenticatePasswordSelfStatusCache(t *testing.T) {
+	cases := []struct {
+		name           string
+		loginMe        map[string]any
+		meRespStatus   string
+		meRespText     string
+		wantStatus     string
+		wantStatusText string
+		wantMeCalls    int32
+	}{
+		{
+			name: "data.Me with status skips redundant /api/v1/me",
+			loginMe: map[string]any{
+				testFieldID:  "uMe",
+				"username":   "me",
+				"name":       "Me User",
+				"status":     StatusBusy,
+				"statusText": "In a meeting",
+			},
+			wantStatus:     StatusBusy,
+			wantStatusText: "In a meeting",
+			wantMeCalls:    0,
+		},
+		{
+			name: "data.Me omitting status still allows GetUserInfoFresh",
+			loginMe: map[string]any{
+				testFieldID: "uMe",
+				"username":  "me",
+				"name":      "Me User",
+			},
+			meRespStatus:   StatusAway,
+			meRespText:     "Lunch",
+			wantStatus:     StatusAway,
+			wantStatusText: "Lunch",
+			wantMeCalls:    1,
+		},
+		{
+			name:           "nil data.Me falls back to /api/v1/me and primes cache",
+			meRespStatus:   StatusOnline,
+			meRespText:     "Active",
+			wantStatus:     StatusOnline,
+			wantStatusText: "Active",
+			wantMeCalls:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var meCalls atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/login":
+					data := map[string]any{
+						"userId":    "uMe",
+						"authToken": "tok-pw",
+					}
+					if tc.loginMe != nil {
+						data["me"] = tc.loginMe
+					}
+
+					writeJSONResponse(t, w, http.StatusOK, map[string]any{
+						"status": "success",
+						"data":   data,
+					})
+				case "/api/v1/me":
+					meCalls.Add(1)
+					writeJSONResponse(t, w, http.StatusOK, map[string]any{
+						testFieldID:      "uMe",
+						"username":       "me",
+						"name":           "Me User",
+						"status":         tc.meRespStatus,
+						"statusText":     tc.meRespText,
+						testFieldSuccess: true,
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			c := newUnitClient(t, srv.URL, nil)
+			c.cred.Login = "me"
+			c.cred.Pass = "secret"
+
+			err := c.authenticate(t.Context())
+			if err != nil {
+				t.Fatalf("authenticate failed: %v", err)
+			}
+
+			me, err := c.GetUserInfoFresh(t.Context(), "uMe")
+			if err != nil {
+				t.Fatalf("GetUserInfoFresh(self) failed: %v", err)
+			}
+
+			if me == nil || me.Status != tc.wantStatus || me.StatusText != tc.wantStatusText {
+				t.Fatalf("unexpected self user: got %+v, want status=%q text=%q", me, tc.wantStatus, tc.wantStatusText)
+			}
+
+			if got := meCalls.Load(); got != tc.wantMeCalls {
+				t.Fatalf("expected %d /api/v1/me calls, got %d", tc.wantMeCalls, got)
+			}
+		})
+	}
+}
+
+func TestPrefetchUsersProbeTimeoutSingleAttempt(t *testing.T) {
+	prevTimeout := userProbeTimeout
+	userProbeTimeout = 40 * time.Millisecond
+
+	t.Cleanup(func() { userProbeTimeout = prevTimeout })
+
+	var listCalls atomic.Int32
+
+	release := make(chan struct{})
+	defer close(release)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users.list" {
+			listCalls.Add(1)
+
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+
+	start := time.Now()
+
+	c.wg.Add(1)
+	c.prefetchUsers(t.Context())
+
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("expected probe to time out quickly under userProbeTimeout, took %s", elapsed)
+	}
+
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("expected single users.list probe attempt on deadline timeout, got %d", got)
+	}
+
+	partial, _ := c.UsersPartial()
+	if !partial {
+		t.Fatal("expected UsersPartial() to be true after probe timeout")
+	}
+
+	select {
+	case ev := <-c.eventCh:
+		if ev.kind != ddpEventUsersLoaded {
+			t.Fatalf("expected ddpEventUsersLoaded, got %v", ev.kind)
+		}
+	default:
+		t.Fatal("expected ddpEventUsersLoaded to be emitted after probe timeout")
+	}
+}
+
+func TestPrefetchUsersProbeRetriesTransientErrorWithinTimeout(t *testing.T) {
+	prevTimeout := userProbeTimeout
+	userProbeTimeout = 3 * time.Second
+
+	t.Cleanup(func() { userProbeTimeout = prevTimeout })
+
+	var listCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/users.list" {
+			if listCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+
+				return
+			}
+
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"users": []map[string]any{
+					{testFieldID: "uAlice", "username": testUserAlice, "status": StatusOnline},
+				},
+				"count":          1,
+				"offset":         0,
+				"total":          1,
+				testFieldSuccess: true,
+			})
+
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := newUnitClient(t, srv.URL, nil)
+
+	c.wg.Add(1)
+	c.prefetchUsers(t.Context())
+
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("expected probe to retry once on transient 503, got %d calls", got)
+	}
+
+	partial, total := c.UsersPartial()
+	if partial || total != 1 {
+		t.Fatalf("expected full user load after transient 503 retry, got partial=%v total=%d", partial, total)
+	}
+
+	if _, ok := c.User("uAlice"); !ok {
+		t.Fatal("expected uAlice to be cached after probe retry succeeded")
+	}
+}
+
+func TestRefreshRoomsAndSubsIfStale(t *testing.T) {
+	var (
+		subsCalls  atomic.Int32
+		roomsCalls atomic.Int32
+		failRooms  atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/subscriptions.get":
+			subsCalls.Add(1)
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"update": []map[string]any{
+					{"rid": "r1", "name": "general", "t": RoomTypeChannel, "open": true},
+				},
+				testFieldSuccess: true,
+			})
+		case "/api/v1/rooms.get":
+			roomsCalls.Add(1)
+
+			if failRooms.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return
+			}
+
+			writeJSONResponse(t, w, http.StatusOK, map[string]any{
+				"update": []map[string]any{
+					{testFieldID: "r1", "name": "general", "t": RoomTypeChannel},
+				},
+				testFieldSuccess: true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	assertCalls := func(step string, wantSubs, wantRooms int32) {
+		t.Helper()
+
+		if subsCalls.Load() != wantSubs || roomsCalls.Load() != wantRooms {
+			t.Fatalf("%s: got subs=%d rooms=%d, want subs=%d rooms=%d",
+				step, subsCalls.Load(), roomsCalls.Load(), wantSubs, wantRooms)
+		}
+	}
+
+	c := newUnitClient(t, srv.URL, nil)
+	c.SetReconnectMessageSyncLimit(15 * time.Minute)
+
+	conn := &ddpConn{closed: make(chan struct{})}
+
+	// Successful reconnect sync records freshness so an immediate
+	// RefreshRoomsAndSubsIfStale skips duplicate subscriptions.get/rooms.get calls.
+	c.syncAfterReconnect(t.Context(), conn, time.Now().Add(-30*time.Minute), 30*time.Minute)
+	assertCalls("syncAfterReconnect", 1, 1)
+
+	err := c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (fresh) failed: %v", err)
+	}
+
+	assertCalls("fresh RefreshRoomsAndSubsIfStale", 1, 1)
+
+	// Stale timestamp triggers a full refresh.
+	c.lastReconnectRoomsSync.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	err = c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (stale) failed: %v", err)
+	}
+
+	assertCalls("stale RefreshRoomsAndSubsIfStale", 2, 2)
+
+	// Failed reconnect sync clears freshness so fallback refresh runs immediately.
+	failRooms.Store(true)
+	c.syncAfterReconnect(t.Context(), conn, time.Now().Add(-30*time.Minute), 30*time.Minute)
+
+	if got := c.lastReconnectRoomsSync.Load(); got != 0 {
+		t.Fatalf("expected failed syncAfterReconnect to clear freshness, got %d", got)
+	}
+
+	failRooms.Store(false)
+
+	beforeSubs := subsCalls.Load()
+	beforeRooms := roomsCalls.Load()
+
+	err = c.RefreshRoomsAndSubsIfStale(t.Context(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RefreshRoomsAndSubsIfStale (post-failure fallback) failed: %v", err)
+	}
+
+	assertCalls("post-failure fallback RefreshRoomsAndSubsIfStale", beforeSubs+1, beforeRooms+1)
+}

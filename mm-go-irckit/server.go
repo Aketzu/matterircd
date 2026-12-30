@@ -1,6 +1,8 @@
 package irckit
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -120,7 +122,55 @@ type ServerConfig struct {
 var (
 	serviceName   = "service"
 	activeClients atomic.Int64
+
+	activeSessionsMu     sync.Mutex
+	activeSessionsCount  int
+	activeSessionsZeroCh chan struct{}
 )
+
+func trackActiveSessionStart() {
+	activeSessionsMu.Lock()
+	if activeSessionsCount == 0 {
+		activeSessionsZeroCh = make(chan struct{})
+	}
+
+	activeSessionsCount++
+	activeSessionsMu.Unlock()
+}
+
+func trackActiveSessionDone() {
+	activeSessionsMu.Lock()
+	activeSessionsCount--
+
+	if activeSessionsCount == 0 && activeSessionsZeroCh != nil {
+		close(activeSessionsZeroCh)
+		activeSessionsZeroCh = nil
+	}
+
+	activeSessionsMu.Unlock()
+}
+
+// WaitActiveSessions blocks until all active IRC client sessions have completed
+// teardown (bridge logout, channel cleanup, and service commands) or ctx expires.
+func WaitActiveSessions(ctx context.Context) error {
+	for {
+		activeSessionsMu.Lock()
+		if activeSessionsCount == 0 {
+			activeSessionsMu.Unlock()
+
+			return nil
+		}
+
+		ch := activeSessionsZeroCh
+		activeSessionsMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 
 func (c ServerConfig) Server() Server {
 	activeClients.Add(1)
@@ -387,6 +437,34 @@ func (s *server) updateGhostNick(u *User, newNick string) {
 	s.Unlock()
 }
 
+func (s *server) tryUpdateGhostNick(owner, ghost *User, newNick string) (*irc.Prefix, bool) {
+	if !isValidClientNick(newNick) || isReservedServiceNick(newNick) {
+		return nil, false
+	}
+
+	if owner != nil && owner != ghost && strings.EqualFold(owner.getNick(), newNick) {
+		return nil, false
+	}
+
+	s.Lock()
+	defer s.Unlock()
+
+	if (s.u != nil && s.u != ghost && strings.EqualFold(s.u.getNick(), newNick)) || s.isNickTakenLocked(ghost, newNick) {
+		return nil, false
+	}
+
+	oldPrefix := ghost.Prefix()
+
+	s.unindexUserNickLocked(ghost, oldPrefix.Name)
+	ghost.setNick(newNick)
+
+	if s.users[ghost.ID()] == ghost {
+		s.indexUserNickLocked(ghost)
+	}
+
+	return oldPrefix, true
+}
+
 func setGhostNick(srv Server, ghost *User, newNick string) {
 	if s, ok := srv.(*server); ok {
 		s.updateGhostNick(ghost, newNick)
@@ -395,6 +473,29 @@ func setGhostNick(srv Server, ghost *User, newNick string) {
 	}
 
 	ghost.setNick(newNick)
+}
+
+func trySetGhostNick(srv Server, owner, ghost *User, newNick string) (*irc.Prefix, bool) {
+	if s, ok := srv.(*server); ok {
+		return s.tryUpdateGhostNick(owner, ghost, newNick)
+	}
+
+	if !isValidClientNick(newNick) || isReservedServiceNick(newNick) {
+		return nil, false
+	}
+
+	if owner != nil && owner != ghost && strings.EqualFold(owner.getNick(), newNick) {
+		return nil, false
+	}
+
+	if existing, ok := srv.HasUser(newNick); ok && existing != ghost {
+		return nil, false
+	}
+
+	oldPrefix := ghost.Prefix()
+	ghost.setNick(newNick)
+
+	return oldPrefix, true
 }
 
 func (s *server) removeUserKeyLocked(u *User, oldID string) (string, bool) {
@@ -501,7 +602,18 @@ func truncateNick(nick string, maxBytes int) string {
 }
 
 func isValidClientNick(nick string) bool {
-	return nick != "" && !strings.ContainsAny(nick, " \t\r\n\x00")
+	if nick == "" || nick[0] == ':' || nick[0] == '#' || nick[0] == '&' {
+		return false
+	}
+
+	for i := range len(nick) {
+		b := nick[i]
+		if b <= ' ' || b == 0x7f || b == '!' || b == '@' || b == ',' || b == '*' || b == '?' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Rename will attempt to rename the given user's Nick if it's available.
@@ -583,7 +695,7 @@ func channelNameOr(u *User, br bridge.Bridger, channelID, name string) string {
 		return name
 	}
 
-	return br.GetChannelName(u.ctx, channelID)
+	return br.GetChannelName(u.sessionContext(), channelID)
 }
 
 // Channel returns an existing or new channel with the give name.
@@ -625,10 +737,10 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	if br != nil {
 		service = br.Protocol()
 		name = channelNameOr(u, br, channelID, nameOverride)
-		info, err = br.GetChannel(u.ctx, channelID)
+		info, err = br.GetChannel(u.sessionContext(), channelID)
 	} else {
 		service = serviceName
-		name = channelID
+		name = cmp.Or(nameOverride, channelID)
 		err = errors.New("no active user bridge")
 	}
 
@@ -658,7 +770,9 @@ func (s *server) ChannelWithName(channelID, nameOverride string) Channel {
 	logger.Tracef("new channel %s (id: %s)", name, channelID)
 
 	s.channels[channelID] = newCh
-	s.channels[name] = newCh
+	if name != "" {
+		s.channels[name] = newCh
+	}
 
 	return newCh
 }
@@ -697,7 +811,13 @@ func (s *server) Connect(u *User) error {
 
 	u.startWriteLoop()
 
-	go s.handle(u)
+	trackActiveSessionStart()
+
+	go func() {
+		defer trackActiveSessionDone()
+
+		s.handle(u)
+	}()
 
 	return nil
 }
@@ -734,25 +854,15 @@ func (s *server) Quit(u *User, message string) {
 	u.eventLoopMutex.Unlock()
 
 	if br != nil {
-		_ = br.Logout(u.ctx)
-
-		u.stopSyncWorkers()
-		u.stopEventLoop()
-		u.finishOutboundSession()
-		u.flushLastViewedAt()
-		u.saveGlobalLastEventTime(u.lastEventTime.Load())
-		u.flushRepliedThreads()
-		u.flushShortIDs()
-
-		u.eventLoopMutex.Lock()
-		if u.br == br {
-			u.setBridgeLocked(nil)
-		}
-		u.eventLoopMutex.Unlock()
+		u.stopAndLogoutBridge(br)
 	}
 
 	for _, ch := range u.Channels() {
-		ch.Part(u, message)
+		if c, ok := ch.(*channel); ok {
+			c.partQuitting(u, message)
+		} else {
+			ch.Part(u, message)
+		}
 	}
 
 	s.sweep(u)
@@ -776,6 +886,11 @@ func (s *server) Len() int {
 func (s *server) welcome(u *User) error {
 	nick := u.getNick()
 
+	var versionParam string
+	if s.config.Version != "" {
+		versionParam = strings.ReplaceAll(s.config.Version, " ", "-")
+	}
+
 	err := u.Encode(
 		&irc.Message{
 			Prefix:   s.Prefix(),
@@ -798,7 +913,7 @@ func (s *server) welcome(u *User) error {
 		&irc.Message{
 			Prefix:  s.Prefix(),
 			Command: irc.RPL_MYINFO,
-			Params:  []string{nick, s.config.Name, s.config.Version, "o", "o"},
+			Params:  []string{nick, s.config.Name, versionParam, "o", "o"},
 		},
 		&irc.Message{
 			Prefix:   s.Prefix(),
@@ -886,14 +1001,136 @@ func isSlackToken(pass string) bool {
 	return false
 }
 
+const (
+	maxConcurrentCommands = 32
+	maxQueuedCommands     = 256
+	maxConcurrentPings    = 4
+	cmdTagMsg             = "TAGMSG"
+)
+
+type cmdJob struct {
+	msg         *irc.Message
+	prevs       []<-chan struct{}
+	next        chan struct{}
+	lockTargets []string
+}
+
+func (s *server) commandLockTargets(u *User, msg *irc.Message) ([]<-chan struct{}, chan struct{}, []string) {
+	switch msg.Command {
+	case irc.PRIVMSG:
+		if len(msg.Params) == 0 {
+			return nil, nil, nil
+		}
+
+		var target string
+
+		if ch, ok := s.HasChannel(msg.Params[0]); ok {
+			target = ch.ID()
+		} else if toUser, ok := s.HasUser(msg.Params[0]); ok {
+			target = toUser.getUser()
+		}
+
+		if target == "" {
+			return nil, nil, nil
+		}
+
+		prevs, next := u.getMsgChanLocks(target)
+
+		return prevs, next, []string{target}
+
+	case irc.PART:
+		rawTargets := msg.Trailing
+		if len(msg.Params) > 0 {
+			rawTargets = msg.Params[0]
+		}
+
+		if rawTargets == "" {
+			return nil, nil, nil
+		}
+
+		var targets []string
+
+		for chName := range strings.SplitSeq(rawTargets, ",") {
+			if ch, ok := s.HasChannel(chName); ok {
+				targets = append(targets, ch.ID())
+			}
+		}
+
+		if len(targets) == 0 {
+			return nil, nil, nil
+		}
+
+		prevs, next := u.getMsgChanLocks(targets...)
+
+		return prevs, next, targets
+
+	default:
+		return nil, nil, nil
+	}
+}
+
+func (s *server) runDecodedCommand(u *User, job cmdJob) {
+	if job.next != nil {
+		defer func() {
+			close(job.next)
+			u.releaseMsgChanLocks(job.next, job.lockTargets...)
+		}()
+
+		for _, prev := range job.prevs {
+			<-prev
+		}
+	}
+
+	if job.msg.Command != irc.QUIT && u.ctx != nil && u.ctx.Err() != nil {
+		return
+	}
+
+	u.recordIRCCommand(job.msg.Command)
+
+	err := s.commands.Run(s, u, job.msg)
+	logMsg := redactIncomingMsg(job.msg)
+
+	switch job.msg.Command {
+	case irc.PING, irc.MODE, cmdTagMsg:
+		logger.Tracef("Executed %#v %#v", logMsg, err)
+	case irc.WHO, irc.WHOIS:
+		logger.Tracef("Executed %#v %#v", logMsg, err)
+	default:
+		logger.Debugf("Executed %#v %#v", logMsg, err)
+	}
+
+	if err == ErrUnknownCommand {
+		// TODO: Emit event?
+	} else if err != nil {
+		errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
+		logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
+		s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
+	}
+}
+
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handle(u *User) {
 	var (
-		partMsg string
-		cmdWg   sync.WaitGroup
+		partMsg     string
+		cmdWg       sync.WaitGroup
+		inFlight    atomic.Int32
+		workerCount int
 	)
 
+	workCh := make(chan cmdJob, maxQueuedCommands)
+	queueSem := make(chan struct{}, maxQueuedCommands)
+	pingSem := make(chan struct{}, maxConcurrentPings)
+
+	registerProfSession(u)
+	defer unregisterProfSession(u)
+
+	// LIFO teardown order: Quit waits up to 5s for msgChanLocks while workers
+	// finish draining, then cancels u.ctx and tears down the bridge; close(workCh)
+	// lets workers exit cleanly; cmdWg.Wait ensures no new handleServiceBot
+	// goroutines can be spawned; waitServiceCommands drains active service commands.
+	defer u.waitServiceCommands()
 	defer cmdWg.Wait()
+	defer close(workCh)
 	defer s.Quit(u, partMsg)
 
 	for msg := range u.DecodeCh {
@@ -911,91 +1148,87 @@ func (s *server) handle(u *User) {
 			msg.Command = strings.ToUpper(msg.Params[0])
 			msg.Params = msg.Params[1:]
 
-			if threadID != "" && msg.Command == "TAGMSG" && len(msg.Params) == 1 { //nolint:goconst
+			if threadID != "" && msg.Command == cmdTagMsg && len(msg.Params) == 1 {
 				msg.Params = append(msg.Params, threadID)
 			}
 		}
 
-		if msg.Command == "TAGMSG" && !isActiveTypingTag(rawTags) {
+		if msg.Command == cmdTagMsg && !isActiveTypingTag(rawTags) {
 			continue
 		}
 
-		var (
-			prevs       []<-chan struct{}
-			next        chan struct{}
-			lockTargets []string
-		)
-
-		switch msg.Command {
-		case irc.PRIVMSG:
-			if len(msg.Params) > 0 {
-				var target string
-
-				if ch, ok := s.HasChannel(msg.Params[0]); ok {
-					target = ch.ID()
-				} else if toUser, ok := s.HasUser(msg.Params[0]); ok {
-					target = toUser.getUser()
-				}
-
-				if target != "" {
-					lockTargets = []string{target}
-					prevs, next = u.getMsgChanLocks(target)
-				}
+		// Handle QUIT and PING outside the bounded worker queue so keepalives and
+		// explicit disconnects always run even when all workers are busy, and
+		// server.handle never blocks reading u.DecodeCh.
+		if msg.Command == irc.QUIT {
+			if u.quitting.Load() {
+				continue
 			}
 
-		case irc.PART:
-			if len(msg.Params) > 0 {
-				var targets []string
+			quitMsg := msg
 
-				for chName := range strings.SplitSeq(msg.Params[0], ",") {
-					if ch, ok := s.HasChannel(chName); ok {
-						targets = append(targets, ch.ID())
-					}
-				}
+			cmdWg.Go(func() {
+				s.runDecodedCommand(u, cmdJob{msg: quitMsg})
+			})
 
-				if len(targets) > 0 {
-					lockTargets = targets
-					prevs, next = u.getMsgChanLocks(targets...)
-				}
-			}
+			continue
 		}
 
-		cmdWg.Add(1)
+		if msg.Command == irc.PING {
+			select {
+			case pingSem <- struct{}{}:
+				pingMsg := msg
 
-		go func(msg *irc.Message, prevs []<-chan struct{}, next chan struct{}, lockTargets []string) {
-			defer cmdWg.Done()
+				cmdWg.Go(func() {
+					defer func() { <-pingSem }()
 
-			if next != nil {
-				defer func() {
-					close(next)
-					u.releaseMsgChanLocks(next, lockTargets...)
-				}()
-
-				for _, prev := range prevs {
-					<-prev
-				}
-			}
-
-			err := s.commands.Run(s, u, msg)
-			logMsg := redactIncomingMsg(msg)
-
-			switch msg.Command {
-			case irc.PING, irc.MODE, "TAGMSG":
-				logger.Tracef("Executed %#v %#v", logMsg, err)
-			case irc.WHO, irc.WHOIS:
-				logger.Tracef("Executed %#v %#v", logMsg, err)
+					s.runDecodedCommand(u, cmdJob{msg: pingMsg})
+				})
 			default:
-				logger.Debugf("Executed %#v %#v", logMsg, err)
 			}
 
-			if err == ErrUnknownCommand {
-				// TODO: Emit event?
-			} else if err != nil {
-				errMsg := fmt.Sprintf("%s: %#v", err.Error(), logMsg)
-				logger.Errorf("handler error for %s: %s", u.ID(), errMsg)
-				s.EncodeMessage(u, irc.PRIVMSG, []string{u.getNick()}, errMsg) //nolint:errcheck
-			}
-		}(msg, prevs, next, lockTargets)
+			continue
+		}
+
+		if u.ctx != nil && u.ctx.Err() != nil {
+			continue
+		}
+
+		select {
+		case queueSem <- struct{}{}:
+		default:
+			recordCmdQueueDrop()
+			logger.Warnf("command queue full for %s, dropping %s", u.ID(), msg.Command)
+			_ = s.EncodeMessage(u, irc.NOTICE, []string{nickOrStar(u)}, "too many commands in flight, please wait")
+
+			continue
+		}
+
+		prevs, next, lockTargets := s.commandLockTargets(u, msg)
+		pending := int(inFlight.Add(1))
+		recordCmdQueueDepth(pending)
+
+		// Guaranteed non-blocking: queueSem capacity matches workCh capacity and
+		// tokens are only released by workers after popping from workCh.
+		workCh <- cmdJob{
+			msg:         msg,
+			prevs:       prevs,
+			next:        next,
+			lockTargets: lockTargets,
+		}
+
+		if workerCount < maxConcurrentCommands && pending > workerCount {
+			workerCount++
+
+			cmdWg.Go(func() {
+				for job := range workCh {
+					<-queueSem
+
+					s.runDecodedCommand(u, job)
+					inFlight.Add(-1)
+				}
+			})
+		}
 	}
 }
 
@@ -1140,6 +1373,11 @@ func (s *server) removeService(nick string) {
 
 //nolint:funlen,gocognit,gocyclo
 func (s *server) handshake(u *User) error {
+	defer func() {
+		clear(u.Pass)
+		u.Pass = nil
+	}()
+
 	// Assign host
 	u.Host = u.ResolveHost()
 	go u.Decode()
@@ -1154,6 +1392,7 @@ func (s *server) handshake(u *User) error {
 
 	// Consume N messages then give up.
 	i := handshakeMsgTolerance
+	capNegotiating := false
 	// Read messages until we filled in USER details.
 outerloop:
 	for {
@@ -1176,7 +1415,10 @@ outerloop:
 
 			// apparently NICK message can have a : prefix on connection
 			// https://github.com/42wim/matterircd/issues/32
-			if (msg.Command == irc.NICK || msg.Command == irc.PASS) && msg.Trailing != "" {
+			if msg.Command == irc.CAP && msg.Trailing != "" && len(msg.Params) == 0 {
+				msg.Params = append(msg.Params, msg.Trailing)
+				msg.Trailing = ""
+			} else if (msg.Command == irc.NICK || msg.Command == irc.PASS || msg.Command == irc.JOIN) && msg.Trailing != "" {
 				msg.Params = append(msg.Params, msg.Trailing)
 			}
 
@@ -1227,12 +1469,22 @@ outerloop:
 				_ = s.EncodeMessage(u, irc.ERR_NOTREGISTERED, []string{"*"}, "Please register first")
 			// https://ircv3.net/specs/extensions/capability-negotiation.html
 			case irc.CAP:
+				sub := strings.ToUpper(msg.Params[0])
+				if sub == irc.CAP_LS || sub == irc.CAP_REQ {
+					capNegotiating = true
+				}
+
 				_ = CmdCap(s, u, msg)
-				continue
+
+				if sub != irc.CAP_END {
+					continue
+				}
+
+				capNegotiating = false
 			}
 
-			if u.getNick() == "" || u.getUser() == "" {
-				// Wait for both to be set before proceeding
+			if capNegotiating || u.getNick() == "" || u.getUser() == "" {
+				// Wait for CAP END (if negotiating) and both NICK and USER before welcoming.
 				continue
 			}
 
@@ -1269,8 +1521,13 @@ outerloop:
 						return ErrHandshakeFailed
 					}
 
-					if postMsg.Command == irc.JOIN && len(postMsg.Params) > 0 {
-						channels := strings.Split(postMsg.Params[0], ",")
+					if postMsg.Command == irc.JOIN && (len(postMsg.Params) > 0 || postMsg.Trailing != "") {
+						joinTarget := postMsg.Trailing
+						if len(postMsg.Params) > 0 {
+							joinTarget = postMsg.Params[0]
+						}
+
+						channels := strings.Split(joinTarget, ",")
 						u.addRequestedChannels(channels)
 						logger.Debugf("Handshake captured autojoin channels: %v", channels)
 
@@ -1457,6 +1714,10 @@ func (s *server) sweep(u *User) {
 				continue
 			}
 
+			if ghost.NumChannels() > 0 {
+				continue
+			}
+
 			s.unindexUserNickLocked(ghost, ghost.getNick())
 
 			// EXPLICITLY release the context to prevent the Go runtime
@@ -1497,6 +1758,18 @@ func (s *server) ChannelCount() int {
 	defer s.RUnlock()
 
 	return len(s.channels)
+}
+
+func (s *server) uniqueChannelCount() int {
+	s.RLock()
+	defer s.RUnlock()
+
+	seen := make(map[Channel]struct{}, len(s.channels))
+	for _, ch := range s.channels {
+		seen[ch] = struct{}{}
+	}
+
+	return len(seen)
 }
 
 func (s *server) UserCount() int {
