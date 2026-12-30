@@ -157,7 +157,7 @@ func deliverReplyColorTest(t *testing.T, u *User, br bridge.Bridger, rc *recordN
 
 		stub.getReplayEvents = func(context.Context, string, int64) []*bridge.Event { return []*bridge.Event{event} }
 
-		assert.True(t, u.replayHistory(&bridge.ChannelInfo{ID: "C1", Name: "ops"}, 1, "stored"))
+		assert.True(t, u.replayHistory(&bridge.ChannelInfo{ID: "C1", Name: "ops"}, 1, "manual"))
 	}
 
 	return rc.take()
