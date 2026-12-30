@@ -7962,6 +7962,28 @@ func (u *User) disconnectNoticeGrace(protocol string) time.Duration {
 	return defaultDisconnectNoticeGrace
 }
 
+// hideReconnectNotice reports whether a reconnect after downtime stays silent.
+// The grace timer does not advance during system suspend, so the wall-clock
+// downtime is checked as well to keep long outages visible.
+func (u *User) hideReconnectNotice(withinGrace bool, downtime time.Duration) bool {
+	if !withinGrace || downtime >= u.disconnectNoticeGrace("") {
+		return false
+	}
+
+	br := u.currentBridge()
+	if br == nil {
+		return false
+	}
+
+	if br.Protocol() == serviceMastodon && u.cfg != nil {
+		return u.cfg.Mastodon().HideBriefReconnects
+	}
+
+	cfg := u.sharedCfgFor(br)
+
+	return cfg != nil && cfg.HideBriefReconnects
+}
+
 func (u *User) cancelDisconnectTimerLocked() {
 	u.disconnectTimerGen++
 	u.disconnectPending = false
@@ -8199,7 +8221,15 @@ func (u *User) completeBridgeReconnect(fromSync, fromEvent bool) (bool, bool, bo
 	u.connMu.Unlock()
 
 	u.recordBridgeReconnect(now)
-	u.sendServerNotice(formatReconnectNotice(protoName, prevUptime, downtime))
+
+	noticeMsg := formatReconnectNotice(protoName, prevUptime, downtime)
+
+	if u.hideReconnectNotice(withinGrace, downtime) {
+		logger.Debugf("%s (IRC notice hidden)", noticeMsg)
+	} else {
+		u.sendServerNotice(noticeMsg)
+	}
+
 	u.refreshOwnStatus(u.sessionContext(), !withinGrace)
 
 	return true, withinGrace, false
