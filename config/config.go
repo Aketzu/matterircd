@@ -562,6 +562,19 @@ func (c *Config) populateLogExcludes(bc *BridgeConfig, section string) {
 	bc.logExcludeChannelsBuilt = true
 }
 
+func (c *Config) populateColors(bc *BridgeConfig, section string) {
+	bc.ThreadContextColor = "off"
+	if key, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
+		bc.ThreadContextColor = c.v.GetString(key)
+	} else if c.v.IsSet("ThreadContextColor") {
+		bc.ThreadContextColor = c.v.GetString("ThreadContextColor")
+	}
+
+	// Invalid colors are reported once by warnConfigOptions and disabled here.
+	bc.ReplyContextColor, _ = parseIRCColor(c.v.GetString(c.key(section, "ReplyContextColor")))
+	bc.ReactionColor, _ = parseIRCColor(c.v.GetString(c.key(section, "ReactionColor")))
+}
+
 func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]parsedMessageFilters) BridgeConfig {
 	k := func(name string) string { return c.key(section, name) }
 
@@ -570,13 +583,6 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		shortenThreadID = c.getInt(key)
 	} else if c.v.IsSet(keyShortenThreadID) {
 		shortenThreadID = c.getInt(keyShortenThreadID)
-	}
-
-	threadContextColor := "off"
-	if key, ok := c.resolveInheritedKey(section, "ThreadContextColor"); ok {
-		threadContextColor = c.v.GetString(key)
-	} else if c.v.IsSet("ThreadContextColor") {
-		threadContextColor = c.v.GetString("ThreadContextColor")
 	}
 
 	hideThreadIDPrefix := false
@@ -590,10 +596,6 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 	if key, ok := c.resolveInheritedKey(section, "QuoteThreaded"); ok {
 		quoteThreaded = c.v.GetBool(key)
 	}
-
-	// Invalid colors are reported once by warnConfigOptions and disabled here.
-	replyContextColor, _ := parseIRCColor(c.v.GetString(k("ReplyContextColor")))
-	reactionColor, _ := parseIRCColor(c.v.GetString(k("ReactionColor")))
 
 	bc := BridgeConfig{
 		Disable: c.v.GetBool(k("Disable")),
@@ -614,19 +616,16 @@ func (c *Config) buildBridgeConfig(section string, msgFilterCache map[string]par
 		SuffixContext:      c.v.GetBool(k("SuffixContext")),
 		ShowContextMulti:   c.v.GetBool(k("ShowContextMulti")),
 		ThreadContext:      c.v.GetString(k("ThreadContext")),
-		ThreadContextColor: threadContextColor,
 		ShortenThreadID:    shortenThreadID,
 		HideThreadIDPrefix: hideThreadIDPrefix,
 		ReplyPrefix:        c.v.GetString(k("ReplyPrefix")),
-
-		ReplyContextColor: replyContextColor,
-		ReactionColor:     reactionColor,
 
 		QuoteThreaded: quoteThreaded,
 		QuoteAuthor:   c.v.GetString(k("QuoteAuthor")),
 
 		DirectoryURL: c.v.GetString(k("DirectoryURL")),
 	}
+	c.populateColors(&bc, section)
 	c.populateLogExcludes(&bc, section)
 	c.populateMessageFilters(&bc, section, msgFilterCache)
 
